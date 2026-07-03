@@ -1,0 +1,49 @@
+# Logs
+logs/
+*.log
+*.err
+
+# Runtime / temp files
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# Archives (historical versions, not source)
+_archive/
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+
+# OS
+desktop.ini
+$RECYCLE.BIN/
+
+# Tunnel credentials (sensitive)
+*.json
+!package.json
+!tsconfig.json
+!.gitignore
+!evals.json
