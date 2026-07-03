@@ -1,4 +1,4 @@
-# Logs
+# Logs (runtime, not source)
 logs/
 *.log
 *.err
@@ -9,9 +9,6 @@ logs/
 *.swp
 .DS_Store
 Thumbs.db
-
-# Archives (historical versions, not source)
-_archive/
 
 # Node
 node_modules/
@@ -41,9 +38,4 @@ build/
 desktop.ini
 $RECYCLE.BIN/
 
-# Tunnel credentials (sensitive)
-*.json
-!package.json
-!tsconfig.json
-!.gitignore
-!evals.json
+# Note: _archive/ is INCLUDED in the repo (historical versions are part of the source)
