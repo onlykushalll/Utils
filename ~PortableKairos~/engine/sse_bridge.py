@@ -192,11 +192,11 @@ class McpSseBridgeHandler(http.server.BaseHTTPRequestHandler):
 
     def end_headers(self):
         origin = self.headers.get("Origin")
-        if origin:
+        if origin and (origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost") or origin.startswith("http://[::1]")):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Credentials", "true")
         else:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            # SECURITY FIX: Removed wildcard CORS — only localhost origins allowed
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         
         req_headers = self.headers.get("Access-Control-Request-Headers")
@@ -329,8 +329,11 @@ class McpSseBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(str(exc).encode("utf-8"))
 
 if __name__ == "__main__":
-    if not os.path.exists(EXE_PATH):
-        print(f"[CRITICAL ERROR] Windows MCP executable not found at: {EXE_PATH}")
+    if not os.path.exists(MCPILOT_PATH):
+        print(f"[CRITICAL ERROR] MCP server (mcpilot.cjs) not found at: {MCPILOT_PATH}")
+        sys.exit(1)
+    if not os.path.exists(local_node):
+        print(f"[CRITICAL ERROR] Node.js runtime not found at: {local_node}")
         sys.exit(1)
 
     print(f"[Bridge] Starting MCP SSE Bridge on port {PORT}...")
