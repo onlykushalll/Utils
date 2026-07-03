@@ -1,0 +1,15 @@
+# Runtime artifacts (not source code)
+asrd.lock
+asrd.log
+*.log
+*.lock
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
