@@ -1,0 +1,75 @@
+<!-- Sample with idiotic layout mistakes for testing the updated validator -->
+<!DOCTYPE html>
+<html>
+<head>
+<title>Bad Layout Test</title>
+<style>
+/* LF-08: no box-sizing reset */
+* { margin: 0; padding: 0; }
+
+/* LF-13: overflow hidden on body */
+body { overflow: hidden; }
+
+/* LF-01: position absolute for layout */
+.hero { position: relative; height: 500px; }
+.hero h1 { position: absolute; top: 50px; left: 50px; }
+.hero p { position: absolute; top: 150px; left: 50px; }
+.hero button { position: absolute; top: 250px; left: 50px; }
+
+/* LF-06: fixed pixel width */
+.container { width: 1200px; margin: 0 auto; }
+
+/* LF-17: z-index escalation */
+.tooltip { z-index: 9999; }
+.modal { z-index: 99999; }
+
+/* LF-20: arbitrary spacing */
+.card { padding: 13px; margin: 22px 7px; gap: 11px; }
+
+/* LF-28: line-height for vertical centering */
+.button { height: 40px; line-height: 40px; }
+
+/* LF-32: desktop-first media query */
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 768px) {
+  .grid { grid-template-columns: 1fr; }
+}
+
+/* LF-33: 100vw */
+.hero-bg { width: 100vw; }
+
+/* LF-34: touch target too small */
+.icon-btn { width: 20px; height: 20px; }
+
+/* LF-49: !important */
+.text { color: red !important; }
+
+/* LF-03: float for layout */
+.sidebar { float: left; width: 25%; }
+.main { float: left; width: 75%; }
+
+/* LF-04: display table */
+.row { display: table; width: 100%; }
+.col { display: table-cell; }
+</style>
+</head>
+<body>
+<div class="hero">
+  <h1>Title</h1>
+  <p>Subtitle</p>
+  <button>Click</button>
+</div>
+<div class="container">
+  <div class="sidebar">Sidebar</div>
+  <div class="main">Main content</div>
+</div>
+<div class="row">
+  <div class="col">Col 1</div>
+  <div class="col">Col 2</div>
+</div>
+<img src="photo.jpg" alt="no dimensions" />
+<input type="email" placeholder="no label" />
+<button class="icon-btn">X</button>
+<div style="background: blue; color: white; padding: 20px; margin: 10px;">Inline styled</div>
+</body>
+</html>

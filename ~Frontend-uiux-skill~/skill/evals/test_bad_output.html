@@ -1,0 +1,78 @@
+<!-- Sample "bad AI output" for testing the validation scripts -->
+<!DOCTYPE html>
+<html>
+<head>
+<title>DeployHQ - Powerful — Beautiful — Fast</title>
+<style>
+:root {
+  --primary: #4f46e5; /* indigo - the AI default */
+}
+.hero {
+  background: linear-gradient(to right, indigo, purple);
+  padding: 80px 40px;
+}
+.hero h1 {
+  font-size: 48px;
+  background: clip-text;
+  -webkit-background-clip: text;
+  color: transparent;
+  background: linear-gradient(to right, #4f46e5, #8b5cf6);
+  transition: all 300ms ease;
+}
+.hero h1:hover {
+  width: 100%;
+}
+.eyebrow {
+  font-size: 14px;
+  color: #999;
+}
+.eyebrow::before {
+  content: "01 — ";
+}
+.card {
+  backdrop-filter: blur(10px);
+  background: rgba(255,255,255,0.3);
+  border-radius: 13px;
+  outline: none;
+  transition: all 200ms ease;
+}
+.cta {
+  background: #000;
+  color: #fff;
+  outline: none;
+}
+.features {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+.feature-card {
+  height: 200px;
+}
+.empty-state {
+  padding: 40px;
+}
+.empty-state p {
+  font-size: 14px;
+  color: #999;
+}
+*:focus { outline: none; }
+</style>
+</head>
+<body>
+<div class="hero">
+  <div class="eyebrow">Features</div>
+  <h1>Deploy — Faster — Better</h1>
+  <p>The platform for everything. Seamlessly integrate cutting-edge technology.</p>
+  <div class="cta">Get started v3.0</div>
+</div>
+<div class="features">
+  <div class="card feature-card" onclick="showFeature(1)">Feature 1</div>
+  <div class="card feature-card" onclick="showFeature(2)">Feature 2</div>
+  <div class="card feature-card" onclick="showFeature(3)">Feature 3</div>
+</div>
+<div class="empty-state">
+  <p>No data</p>
+</div>
+<div onclick="handleClick()">Click me</div>
+</body>
+</html>
