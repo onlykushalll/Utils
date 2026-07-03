@@ -1,0 +1,6 @@
+MCPilot v3.1 running on http://localhost:7878
+  77 tools available
+  Auth: Bearer token required
+  New: app_control, window_management, keyboard, mouse, ui_tree, ui_find, ui_click, ui_read
+  New: registry, services, scheduled_tasks, env, battery, audio, display, wifi, bluetooth
+  New: process_detailed, taskbar_control, desktop_icons, shell_execute, event_log, powershell_run
