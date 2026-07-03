@@ -1,4 +1,4 @@
-# MCPilot v2 — Local MCP Server
+# MCPilot — Local MCP Server
 
 **53 tools** | Zero dependencies | Pure Node.js | Auth-protected
 
