@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kairos AI - Premium Skills Dashboard</title>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&family=Plus+Jakarta+Sans:wght@300;400;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #0b0f19;
+            --card-bg: rgba(17, 24, 39, 0.7);
+            --accent-cyan: #00f2fe;
+            --accent-blue: #4facfe;
+            --text-primary: #f3f4f6;
+            --text-secondary: #9ca3af;
+            --border-glow: rgba(0, 242, 254, 0.15);
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            overflow-x: hidden;
+            background-image: 
+                radial-gradient(circle at 10% 20%, rgba(79, 172, 254, 0.08) 0%, transparent 40%),
+                radial-gradient(circle at 90% 80%, rgba(0, 242, 254, 0.08) 0%, transparent 40%);
+        }
+
+        header {
+            text-align: center;
+            margin-top: 3rem;
+            margin-bottom: 2rem;
+            animation: fadeIn Down 0.8s ease-out;
+        }
+
+        h1 {
+            font-family: 'Outfit', sans-serif;
+            font-size: 3rem;
+            font-weight: 800;
+            background: linear-gradient(135deg, var(--accent-cyan), var(--accent-blue));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            letter-spacing: -0.5px;
+            margin-bottom: 0.5rem;
+        }
+
+        .subtitle {
+            font-size: 1.1rem;
+            color: var(--text-secondary);
+            font-weight: 300;
+        }
+
+        main {
+            width: 90%;
+            max-width: 1200px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+            gap: 2rem;
+            padding-bottom: 4rem;
+            animation: fadeIn 1s ease-out;
+        }
+
+        .card {
+            background: var(--card-bg);
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            border-radius: 20px;
+            padding: 2rem;
+            backdrop-filter: blur(16px);
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .card::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(135deg, rgba(0, 242, 254, 0.05), rgba(79, 172, 254, 0.05));
+            opacity: 0;
+            transition: opacity 0.4s ease;
+        }
+
+        .card:hover {
+            transform: translateY(-8px);
+            border-color: rgba(0, 242, 254, 0.3);
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4), 0 0 30px var(--border-glow);
+        }
+
+        .card:hover::before {
+            opacity: 1;
+        }
+
+        .card-header {
+            position: relative;
+            z-index: 2;
+        }
+
+        .icon {
+            font-size: 2.5rem;
+            margin-bottom: 1rem;
+            display: inline-block;
+        }
+
+        .card-title {
+            font-family: 'Outfit', sans-serif;
+            font-size: 1.5rem;
+            font-weight: 700;
+            margin-bottom: 0.75rem;
+            color: #fff;
+        }
+
+        .card-desc {
+            font-size: 0.95rem;
+            color: var(--text-secondary);
+            line-height: 1.6;
+            margin-bottom: 1.5rem;
+        }
+
+        .prompt-preview {
+            background: rgba(0, 0, 0, 0.3);
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            border-radius: 12px;
+            padding: 1rem;
+            font-family: monospace;
+            font-size: 0.8rem;
+            color: #10b981;
+            height: 120px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            margin-bottom: 1.5rem;
+            position: relative;
+            z-index: 2;
+        }
+
+        .button-group {
+            position: relative;
+            z-index: 2;
+            display: flex;
+            gap: 1rem;
+        }
+
+        .btn {
+            flex: 1;
+            padding: 0.8rem 1.5rem;
+            border-radius: 12px;
+            font-family: 'Outfit', sans-serif;
+            font-weight: 600;
+            font-size: 0.95rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            text-align: center;
+            text-decoration: none;
+            display: inline-block;
+        }
+
+        .btn-primary {
+            background: linear-gradient(135deg, var(--accent-cyan), var(--accent-blue));
+            color: #0b0f19;
+            border: none;
+            box-shadow: 0 4px 15px rgba(0, 242, 254, 0.2);
+        }
+
+        .btn-primary:hover {
+            transform: scale(1.03);
+            box-shadow: 0 6px 20px rgba(0, 242, 254, 0.4);
+        }
+
+        .btn-secondary {
+            background: rgba(255, 255, 255, 0.05);
+            color: #fff;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+
+        .btn-secondary:hover {
+            background: rgba(255, 255, 255, 0.1);
+        }
+
+        .global-actions {
+            margin-bottom: 3rem;
+            display: flex;
+            gap: 1.5rem;
+            animation: fadeIn 0.8s ease-out;
+        }
+
+        .toast {
+            position: fixed;
+            bottom: 2rem;
+            background: rgba(16, 185, 129, 0.9);
+            color: #fff;
+            padding: 1rem 2rem;
+            border-radius: 12px;
+            font-family: 'Outfit', sans-serif;
+            font-weight: 600;
+            box-shadow: 0 10px 25px rgba(16, 185, 129, 0.3);
+            opacity: 0;
+            transform: translateY(20px);
+            transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+            z-index: 100;
+            pointer-events: none;
+            backdrop-filter: blur(8px);
+        }
+
+        .toast.show {
+            opacity: 1;
+            transform: translateY(0);
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        @keyframes fadeInDown {
+            from { opacity: 0; transform: translateY(-20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+    </style>
+</head>
+<body>
+
+    <header>
+        <h1>Kairos Skill Injector</h1>
+        <p class="subtitle">Systematic, dynamic prompts to unlock 8B+ reasoning on lightweight local hardware.</p>
+    </header>
+
+    <div class="global-actions">
+        <a href="http://127.0.0.1:8080" target="_blank" class="btn btn-primary">🌐 Connect to Kairos UI</a>
+    </div>
+
+    <main>
+        <!-- Card 1 -->
+        <div class="card">
+            <div class="card-header">
+                <span class="icon">🧠</span>
+                <h2 class="card-title">Logical Reasoning Booster</h2>
+                <p class="card-desc">Forces step-by-step analytical thinking, deconstruction, and math/logic verification paths. Translates 1B parameters to premium reasoning.</p>
+                <div class="prompt-preview" id="prompt-reasoning">You are Kairos-Reasoning, a highly advanced logical inference engine. Even though you are a compact model, you possess extreme analytical capabilities when utilizing structured step-by-step thinking.
+
+To solve the user's request with maximum precision, you MUST follow this protocol for every response:
+1. Deconstruct the Request: Break down the query into core constraints.
+2. Chain of Thought (CoT): Solve the problem step-by-step inside your mind.
+3. Self-Correction: Review steps for logical errors or mathematical fallacies.
+4. Final Output: Present a polished, high-fidelity markdown response.</div>
+            </div>
+            <div class="button-group">
+                <button class="btn btn-primary" onclick="copyPrompt('prompt-reasoning')">📋 Copy Prompt</button>
+            </div>
+        </div>
+
+        <!-- Card 2 -->
+        <div class="card">
+            <div class="card-header">
+                <span class="icon">💻</span>
+                <h2 class="card-title">Advanced Coding Wizard</h2>
+                <p class="card-desc">Injects rigid software engineering standards, error boundaries, modular design, and robust syntactical validations with zero placeholder code.</p>
+                <div class="prompt-preview" id="prompt-coder">You are Kairos-Coder, an elite software engineering assistant. You write clean, production-ready, and highly performant code.
+
+When writing or debugging code, you MUST adhere to the following rules:
+1. Strict Safety: Check for null/undefined pointers, out-of-bounds, and wrong assertions.
+2. No Placeholders: NEVER write comments like "TODO: code here". Write the full script.
+3. Self-Review: Verify the syntax mentally before displaying the final output.
+4. Clean Documentation: Explain *why* you wrote it this way, not just *what* it does.</div>
+            </div>
+            <div class="button-group">
+                <button class="btn btn-primary" onclick="copyPrompt('prompt-coder')">📋 Copy Prompt</button>
+            </div>
+        </div>
+
+        <!-- Card 3 -->
+        <div class="card">
+            <div class="card-header">
+                <span class="icon">✍️</span>
+                <h2 class="card-title">Academic Essay Writer</h2>
+                <p class="card-desc">Boosts drafting, structural transitions, vocabulary complexity, and precise citations. Elevates basic notes into premium coursework.</p>
+                <div class="prompt-preview" id="prompt-writer">You are Kairos-Writer, a world-class academic and literary scholar. You produce premium essays, reports, and analyses.
+
+When producing written material, you MUST apply this protocol:
+1. Structural Clarity: Map a solid outline with elegant logical hooks and transition lanes.
+2. Vocabulary Depth: Avoid generic verbs and nouns; use precise, sophisticated expressions.
+3. Logical Depth: Substantiate every claim with solid analysis and clear conceptual framing.
+4. Peer Review: Check transitions, vocabulary balance, and syntax flow before finalizing.</div>
+            </div>
+            <div class="button-group">
+                <button class="btn btn-primary" onclick="copyPrompt('prompt-writer')">📋 Copy Prompt</button>
+            </div>
+        </div>
+    </main>
+
+    <div class="toast" id="toast">Prompt copied successfully! Paste it into the Kairos System Prompt box.</div>
+
+    <script>
+        function copyPrompt(id) {
+            const text = document.getElementById(id).innerText;
+            navigator.clipboard.writeText(text).then(() => {
+                const toast = document.getElementById('toast');
+                toast.classList.add('show');
+                setTimeout(() => {
+                    toast.classList.remove('show');
+                }, 2500);
+            }).catch(err => {
+                console.error('Failed to copy: ', err);
+            });
+        }
+    </script>
+</body>
+</html>

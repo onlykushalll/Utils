@@ -1,0 +1,38 @@
+{%- if tools %}
+    {{- '<|im_start|>system\nYou are a helpful assistant with access to the following tools.\n\n' }}
+    {%- for tool in tools %}
+        {{- 'Tool Name: ' + tool.function.name + '\n' }}
+        {{- 'Tool Description: ' + tool.function.description + '\n' }}
+        {%- if tool.function.parameters is string %}
+            {{- 'Tool Parameters: ' + tool.function.parameters + '\n\n' }}
+        {%- else %}
+            {{- 'Tool Parameters: ' + (tool.function.parameters | tojson) + '\n\n' }}
+        {%- endif %}
+    {%- endfor %}
+    {{- 'To call a tool, you MUST use the following exact format. Do not output anything else when calling a tool:\n```json\n{"name": "tool_name", "arguments": {"arg_name": "arg_value"}}\n```\n<|im_end|>\n' }}
+{%- else %}
+    {{- '<|im_start|>system\nYou are a helpful assistant.\n<|im_end|>\n' }}
+{%- endif %}
+{%- for message in messages %}
+    {%- if message.role == "user" %}
+        {{- '<|im_start|>user\n' + message.content + '<|im_end|>\n' }}
+    {%- elif message.role == "assistant" %}
+        {{- '<|im_start|>assistant\n' }}
+        {%- if message.tool_calls %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if tool_call.function.arguments is string %}
+                    {{- '```json\n{"name": "' + tool_call.function.name + '", "arguments": ' + tool_call.function.arguments + '}\n```\n' }}
+                {%- else %}
+                    {{- '```json\n{"name": "' + tool_call.function.name + '", "arguments": ' + (tool_call.function.arguments | tojson) + '}\n```\n' }}
+                {%- endif %}
+            {%- endfor %}
+        {%- else %}
+            {{- message.content + '<|im_end|>\n' }}
+        {%- endif %}
+    {%- elif message.role == "tool" %}
+        {{- '<|im_start|>tool\n<tool_response>\n' + message.content + '\n</tool_response>\n<|im_end|>\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+{%- endif %}

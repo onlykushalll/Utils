@@ -1,0 +1,19 @@
+{
+  "conv": {
+    "id": "7cf77fd7-4d46-4964-b5ae-7b7acc5db9b0",
+    "name": "hi",
+    "mcpServerOverrides": [
+      {
+        "serverId": "36b6916d-5ac4-40af-b00a-28384b203261",
+        "enabled": true
+      }
+    ]
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "open calc",
+      "type": "text"
+    }
+  ]
+}

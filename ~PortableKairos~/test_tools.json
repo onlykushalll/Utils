@@ -1,0 +1,22 @@
+{
+  "messages": [
+    {"role": "user", "content": "open calc"}
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "app",
+        "description": "Open an application like calculator",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "cmd": {"type": "string", "description": "The executable name"}
+          },
+          "required": ["cmd"]
+        }
+      }
+    }
+  ],
+  "stream": false
+}
