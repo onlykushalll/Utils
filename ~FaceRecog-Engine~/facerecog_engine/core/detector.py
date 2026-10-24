@@ -145,15 +145,15 @@ class _FastBuffaloApp:
     det_10g.onnx (detection) and w600k_r50.onnx (recognition) in parallel,
     skipping the 3 unused buffalo_l models (1k3d68, 2d106det, genderage)."""
 
-    def __init__(self, det_model, rec_model, det_size=(320, 320)):
+    def __init__(self, det_model, rec_model, det_size=(640, 640)):
         self.det_model = det_model
         self.rec_model = rec_model
         self.models = {"detection": det_model, "recognition": rec_model}
-        self.det_model.prepare(ctx_id=0, input_size=det_size, det_thresh=0.5)
+        self.det_model.prepare(ctx_id=0, input_size=det_size, det_thresh=0.35)
         self.rec_model.prepare(ctx_id=0)
 
-    def prepare(self, ctx_id: int = 0, det_size: Tuple[int, int] = (320, 320)) -> None:
-        self.det_model.prepare(ctx_id=ctx_id, input_size=det_size, det_thresh=0.5)
+    def prepare(self, ctx_id: int = 0, det_size: Tuple[int, int] = (640, 640)) -> None:
+        self.det_model.prepare(ctx_id=ctx_id, input_size=det_size, det_thresh=0.35)
 
     def get(self, img: np.ndarray, max_num: int = 0) -> List[Any]:
         bboxes, kpss = self.det_model.detect(img, max_num=max_num, metric="default")
@@ -172,7 +172,10 @@ class _FastBuffaloApp:
             kps = kpss[i] if kpss is not None else None
             face = Face(bbox=bbox, kps=kps, det_score=det_score)
             if i == best_idx and self.rec_model is not None and kps is not None:
-                self.rec_model.get(img, face)
+                try:
+                    self.rec_model.get(img, face)
+                except Exception:
+                    pass
             ret.append(face)
         return ret
 

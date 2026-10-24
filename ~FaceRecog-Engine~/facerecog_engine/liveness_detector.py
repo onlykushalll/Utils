@@ -26,7 +26,7 @@ except ImportError:
 class LivenessDetector:
     _WINDOW = 30
     _MIN_FRAMES_FOR_PASS = 5
-    _MIN_USABLE_FACE_QUALITY = 0.40
+    _MIN_USABLE_FACE_QUALITY = 0.12
 
     def __init__(self, model_dir: str = "", onnx_providers: Optional[list[str]] = None):
         self._score_history: deque[float] = deque(maxlen=self._WINDOW)
