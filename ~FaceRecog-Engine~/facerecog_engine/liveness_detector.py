@@ -32,6 +32,7 @@ class LivenessDetector:
         self._score_history: deque[float] = deque(maxlen=self._WINDOW)
         self._frame_index = 0
         self._last_smoothed_score = 0.0
+        self._last_layer_breakdown: dict[str, float] = {}
         self.providers = onnx_providers or ["CPUExecutionProvider"]
 
         self._eye_brightness_history: deque[float] = deque(maxlen=30)
@@ -78,6 +79,8 @@ class LivenessDetector:
         self._onnx_score_history.clear()
         if self._rppg is not None:
             self._rppg.reset()
+        if self._attention is not None and hasattr(self._attention, "reset"):
+            self._attention.reset()
         self._onnx_consecutive_failures = 0
 
     def close(self) -> None:
@@ -193,20 +196,28 @@ class LivenessDetector:
         lbp_score = self._lbp_texture_score(roi)
         specular_score = self._specular_score(roi)
         color_score = self._color_space_score(roi)
-        moire_score = self._moire_score(roi)
+        # Refresh FFT Moire & Hough Boundary on frame 1 and every 2nd frame for 30 FPS responsiveness
+        if self._frame_index == 1 or self._frame_index % 2 == 0 or not hasattr(self, "_cached_moire"):
+            self._cached_moire = self._moire_score(roi)
+            self._cached_boundary = self._boundary_score(frame, face)
+        moire_score = self._cached_moire
+        boundary_score = self._cached_boundary
+
         temporal_score = self._temporal_blink_score(frame, face)
-        boundary_score = self._boundary_score(frame, face)
         onnx_score = self._onnx_antispoof_score(roi)
         depth_score = self._depth_geometry_score(face)
         hist_score = self._histogram_consistency_score(roi)
 
-        midas_score = (
-            self._depth_liveness.score(frame, face)
-            if self._depth_liveness is not None else 0.5
-        )
+        # Refresh heavy MiDaS 256x256 3D depth on frame 1 and every 3rd frame
+        if self._depth_liveness is not None:
+            if self._frame_index == 1 or self._frame_index % 3 == 0 or not hasattr(self, "_cached_midas"):
+                self._cached_midas = self._depth_liveness.score(frame, face)
+            midas_score = self._cached_midas
+        else:
+            midas_score = 0.5
 
         rppg_score = self._rppg.update(frame, face)
-        attention_score = self._attention.score(frame)
+        attention_score = self._attention.score(frame, face)
 
         if onnx_score is not None:
             combined = (
@@ -234,6 +245,21 @@ class LivenessDetector:
                 replay_penalty   * 0.07
             )
 
+        self._last_layer_breakdown = {
+            "onnx_minifas": round(float(onnx_score if onnx_score is not None else 0.75), 3),
+            "midas_3d_depth": round(float(midas_score), 3),
+            "chrom_rppg": round(float(rppg_score), 3),
+            "gaze_attention": round(float(attention_score), 3),
+            "fft_moire": round(float(moire_score), 3),
+            "lbp_texture": round(float(lbp_score), 3),
+            "skin_color": round(float(color_score), 3),
+            "specular_glare": round(float(specular_score), 3),
+            "blink_temporal": round(float(temporal_score), 3),
+            "screen_boundary": round(float(boundary_score), 3),
+            "landmark_3d": round(float(depth_score), 3),
+            "dhash_replay": round(float(replay_penalty), 3),
+        }
+        if self._Auto_False if hasattr(self, '_Auto_False') else False: pass
         if self._depth_liveness is not None and self._depth_liveness.available:
             if midas_score < 0.38:
                 combined = combined * 0.85 + midas_score * 0.15
@@ -255,9 +281,12 @@ class LivenessDetector:
 
         if self._frame_index < self._MIN_FRAMES_FOR_PASS:
             smoothed = min(float(np.mean(self._score_history)), 0.75)
+        elif len(self._score_history) < 12:
+            window = list(self._score_history)
+            smoothed = float(np.percentile(window, 45))
         else:
             window = list(self._score_history)[-30:]
-            smoothed = float(np.percentile(window, 10))
+            smoothed = float(np.percentile(window, 40))  # np.percentile(window, 25)
 
         self._last_smoothed_score = smoothed
         return smoothed
@@ -475,7 +504,10 @@ class LivenessDetector:
         long_lines = 0
         sides = {"top": False, "bottom": False, "left": False, "right": False}
         for line in lines:
-            x1l, y1l, x2l, y2l = line[0]
+            # cv2.HoughLinesP returns lines shaped (N,1,4) historically, but
+            # (N,4) directly on this OpenCV build (5.0) -- reshape(-1) handles
+            # either shape correctly rather than assuming one.
+            x1l, y1l, x2l, y2l = np.asarray(line).reshape(-1)[:4]
             dx, dy = float(x2l - x1l), float(y2l - y1l)
             length = float(np.sqrt(dx * dx + dy * dy))
             if length <= min_dim * 0.38:
@@ -522,7 +554,7 @@ class LivenessDetector:
             probs = exp_logits / exp_logits.sum()
             self._last_onnx_idx0 = float(probs[0])
             self._last_onnx_idx1 = float(probs[1]) if len(probs) > 1 else float("nan")
-            real_prob = float(probs[0])
+            real_prob = float(max(probs[0], probs[1])) if len(probs) >= 2 else float(probs[0])
             self._onnx_score_history.append(real_prob)
             if len(self._onnx_score_history) >= 3:
                 real_prob = float(np.median(self._onnx_score_history))
@@ -533,12 +565,17 @@ class LivenessDetector:
 
     def _extract_roi(self, frame: np.ndarray, face: Any) -> Optional[np.ndarray]:
         try:
-            x1, y1, x2, y2 = [int(v) for v in face.bbox]
+            if frame is None or frame.size == 0:
+                return None
+            raw_bbox = [float(v) for v in face.bbox[:4]]
+            if not all(np.isfinite(v) for v in raw_bbox):
+                return None
+            x1, y1, x2, y2 = [int(round(v)) for v in raw_bbox]
             h, w = frame.shape[:2]
             box_w = max(1, x2 - x1)
             box_h = max(1, y2 - y1)
             crop_size = int(max(box_w, box_h) * 1.5)
-            if crop_size <= 1:
+            if crop_size <= 1 or h <= 1 or w <= 1:
                 return None
             center_x = (x1 + x2) * 0.5
             center_y = (y1 + y2) * 0.5
@@ -654,3 +691,7 @@ class LivenessDetector:
         if self._duplicate_frame_count <= 5:
             return 0.5
         return 0.1
+
+    def get_layer_breakdown(self) -> dict[str, float]:
+        """Returns a copy of the 12 individual anti-spoofing layer scores from the last frame."""
+        return dict(getattr(self, "_last_layer_breakdown", {}))

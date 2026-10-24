@@ -393,6 +393,7 @@ class FaceSecurityEngine:
 # ==========================================
 def _register_mock_module(name, attributes):
     mod = ModuleType(name)
+    mod.__path__ = []
     for k, v in attributes.items():
         setattr(mod, k, v)
     sys.modules[name] = mod
@@ -454,6 +455,31 @@ engine_submod = _register_mock_module('facerecog_engine.core.engine', {
     'VerificationResult': VerificationResult,
 })
 core_mod.engine = engine_submod
+
+import importlib.util
+_det_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'facerecog_engine', 'core', 'detector.py')
+_spec = importlib.util.spec_from_file_location('facerecog_engine.core.detector', _det_path)
+detector_submod = importlib.util.module_from_spec(_spec)
+detector_submod.__path__ = []
+sys.modules['facerecog_engine.core.detector'] = detector_submod
+_spec.loader.exec_module(detector_submod)
+core_mod.detector = detector_submod
+
+facerecog_engine_mod.core = core_mod
+
+_pkg_root = os.path.dirname(os.path.dirname(__file__))
+for _mod_name in ('enrollment', 'template_store'):
+    _mod_file = os.path.join(_pkg_root, 'facerecog_engine', f'{_mod_name}.py')
+    if os.path.exists(_mod_file):
+        _sp = importlib.util.spec_from_file_location(f'facerecog_engine.{_mod_name}', _mod_file)
+        _m = importlib.util.module_from_spec(_sp)
+        _m.__path__ = []
+        sys.modules[f'facerecog_engine.{_mod_name}'] = _m
+        _sp.loader.exec_module(_m)
+        setattr(facerecog_engine_mod, _mod_name, _m)
+        for _attr in getattr(_m, '__all__', dir(_m)):
+            if not _attr.startswith('_'):
+                setattr(facerecog_engine_mod, _attr, getattr(_m, _attr))
 
 # ==========================================
 # Pytest Fixtures

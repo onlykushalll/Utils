@@ -38,6 +38,9 @@ class VirtualCameraDetector:
         if os.name != "nt":
             return False
             
+        # Normalize negative external-feed camera_idx (-1) to default physical camera 0
+        camera_index = max(0, int(camera_index))
+
         now = time.monotonic()
         with self._lock:
             cached = self._cache.get(camera_index)
@@ -144,7 +147,7 @@ class VirtualCameraDetector:
             )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                capture_output=True, text=True, timeout=3
+                capture_output=True, text=True, timeout=3, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
             )
             if result.returncode == 0 and result.stdout.strip():
                 import json
@@ -166,7 +169,7 @@ class VirtualCameraDetector:
         try:
             result = subprocess.run(
                 ["wmic", "path", "Win32_PnPEntity", "where", "PNPClass='Camera'", "get", "Name", "/format:list"],
-                capture_output=True, text=True, timeout=3
+                capture_output=True, text=True, timeout=3, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
             )
             names = [
                 line.split("=", 1)[1].strip()
@@ -189,7 +192,7 @@ class VirtualCameraDetector:
             )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                capture_output=True, text=True, timeout=3
+                capture_output=True, text=True, timeout=3, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
             )
             names = [n.strip() for n in result.stdout.strip().splitlines() if n.strip()]
             if camera_index < len(names):
@@ -210,7 +213,7 @@ class VirtualCameraDetector:
             )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                capture_output=True, text=True, timeout=3
+                capture_output=True, text=True, timeout=3, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
             )
             if result.returncode != 0:
                 return None
