@@ -90,6 +90,11 @@ class FaceRecognizer:
         if hasattr(face, "normed_embedding") and face.normed_embedding is not None:
             return face.normed_embedding
 
+        if self._app is not None and hasattr(self._app, 'extract_embedding'):
+            emb = self._app.extract_embedding(frame, face)
+            if emb is not None:
+                return emb
+
         # If face_analysis_app is supplied, run analysis and select the face matching `face.bbox` by IoU
         if self._app is not None:
             try:

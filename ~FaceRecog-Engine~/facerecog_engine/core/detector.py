@@ -140,28 +140,67 @@ class FaceDetection:
     confidence: float = 0.0
 
 
+_ARCFACE_DST_112 = np.array(
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366], [41.5493, 92.3655], [70.7299, 92.2041]],
+    dtype=np.float32,
+)
+
+
+def _align_face_112(img: np.ndarray, kps: np.ndarray) -> np.ndarray:
+    """Pure OpenCV 5-point similarity alignment to 112x112 (bypasses broken skimage.transform)."""
+    src = np.asarray(kps[:5], dtype=np.float32)
+    M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST_112, method=cv2.LMEDS)
+    if M is None:
+        M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST_112)
+    if M is not None:
+        return cv2.warpAffine(img, M, (112, 112), borderValue=0.0)
+    return cv2.resize(img, (112, 112))
+
+
 class _FastBuffaloApp:
     """Lightweight drop-in replacement for FaceAnalysis that loads ONLY
-    det_10g.onnx (detection) and w600k_r50.onnx (recognition) in parallel,
-    skipping the 3 unused buffalo_l models (1k3d68, 2d106det, genderage)."""
+    det_10g.onnx (detection) and w600k_r50.onnx (recognition) in parallel
+    and uses pure-OpenCV 5-point alignment so skimage never crashes."""
 
     def __init__(self, det_model, rec_model, det_size=(640, 640)):
         self.det_model = det_model
         self.rec_model = rec_model
         self.models = {"detection": det_model, "recognition": rec_model}
-        self.det_model.prepare(ctx_id=0, input_size=det_size, det_thresh=0.35)
+        self.det_model.prepare(ctx_id=0, input_size=(640, 640), det_thresh=0.35)
         self.rec_model.prepare(ctx_id=0)
 
     def prepare(self, ctx_id: int = 0, det_size: Tuple[int, int] = (640, 640)) -> None:
-        self.det_model.prepare(ctx_id=ctx_id, input_size=det_size, det_thresh=0.35)
+        self.det_model.prepare(ctx_id=ctx_id, input_size=(640, 640), det_thresh=0.35)
+
+    def extract_embedding(self, img: np.ndarray, face: Any) -> Optional[np.ndarray]:
+        if self.rec_model is None:
+            return None
+        try:
+            kps = getattr(face, "kps", None)
+            if kps is not None:
+                aimg = _align_face_112(img, kps)
+            else:
+                x1, y1, x2, y2 = [max(0, int(v)) for v in face.bbox[:4]]
+                aimg = cv2.resize(img[y1:max(y1+2, y2), x1:max(x1+2, x2)], (112, 112))
+            feat = self.rec_model.get_feat(aimg).flatten().astype(np.float32)
+            norm = float(np.linalg.norm(feat))
+            if norm > 1e-6:
+                feat = feat / norm
+            face.embedding = feat
+            face.normed_embedding = feat
+            return feat
+        except Exception:
+            try:
+                self.rec_model.get(img, face)
+                return getattr(face, "normed_embedding", getattr(face, "embedding", None))
+            except Exception:
+                return None
 
     def get(self, img: np.ndarray, max_num: int = 0) -> List[Any]:
         bboxes, kpss = self.det_model.detect(img, max_num=max_num, metric="default")
         if bboxes.shape[0] == 0:
             return []
         ret = []
-        # Sort largest/highest-confidence face first and only run heavy 512-d ArcFace
-        # on the top primary candidate during detect(); FaceRecognizer extracts on demand if needed.
         best_idx = 0
         if bboxes.shape[0] > 1:
             areas = (bboxes[:, 2] - bboxes[:, 0]) * (bboxes[:, 3] - bboxes[:, 1]) * bboxes[:, 4]
@@ -171,14 +210,10 @@ class _FastBuffaloApp:
             det_score = bboxes[i, 4]
             kps = kpss[i] if kpss is not None else None
             face = Face(bbox=bbox, kps=kps, det_score=det_score)
-            if i == best_idx and self.rec_model is not None and kps is not None:
-                try:
-                    self.rec_model.get(img, face)
-                except Exception:
-                    pass
+            if i == best_idx and self.rec_model is not None:
+                self.extract_embedding(img, face)
             ret.append(face)
         return ret
-
 
 class FaceDetector:
     """InsightFace RetinaFace wrapper with fast parallel direct ONNX loading."""

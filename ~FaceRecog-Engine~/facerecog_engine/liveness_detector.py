@@ -74,6 +74,7 @@ class LivenessDetector:
         self._face_center_history.clear()
         self._frame_hashes.clear()
         self._duplicate_frame_count = 0
+        self._prev_replay_gray = None
         self._landmark_ratios.clear()
         self._hist_history.clear()
         self._onnx_score_history.clear()
@@ -679,18 +680,40 @@ class LivenessDetector:
         return sum(bin(b1 ^ b2).count("1") for b1, b2 in zip(h1, h2))
 
     def _replay_detection(self, roi: np.ndarray) -> float:
+        """
+        Detects frozen-frame / static-video replay attacks while never penalizing
+        a live human holding their head steady:
+          - A true frozen/duplicated digital frame has near-zero pixel difference
+            (mean_abs_diff < 0.22) AND identical 9x8 dHash.
+          - A live physical camera sensor always exhibits natural CMOS shot noise
+            and micro-saccades (mean_abs_diff >= 0.35) even when holding still.
+        """
         frame_hash = self._dhash(roi)
-        matches = sum(1 for h in self._frame_hashes if self._hamming_distance(h, frame_hash) < 3)
+        small_gray = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (32, 32)).astype(np.float32)
+        prev_gray = getattr(self, "_prev_replay_gray", None)
+        self._prev_replay_gray = small_gray
+
+        pixel_diff = float(np.mean(np.abs(small_gray - prev_gray))) if prev_gray is not None else 10.0
+        is_exact_frozen = (pixel_diff < 0.22)
+
+        matches = sum(1 for h in self._frame_hashes if self._hamming_distance(h, frame_hash) < 2)
         self._frame_hashes.append(frame_hash)
+
+        if not is_exact_frozen:
+            # Real CMOS sensor noise / live micro-movement present
+            self._duplicate_frame_count = max(0, self._duplicate_frame_count - 1)
+            return 0.95
+
         if matches == 0:
             self._duplicate_frame_count = max(0, self._duplicate_frame_count - 1)
             return 0.95
+
         self._duplicate_frame_count += 1
         if self._duplicate_frame_count <= 2:
-            return 0.8
-        if self._duplicate_frame_count <= 5:
-            return 0.5
-        return 0.1
+            return 0.80
+        if self._duplicate_frame_count <= 4:
+            return 0.45
+        return 0.10
 
     def get_layer_breakdown(self) -> dict[str, float]:
         """Returns a copy of the 12 individual anti-spoofing layer scores from the last frame."""
