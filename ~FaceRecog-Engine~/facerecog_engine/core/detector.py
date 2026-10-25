@@ -157,6 +157,23 @@ def _align_face_112(img: np.ndarray, kps: np.ndarray) -> np.ndarray:
     return cv2.resize(img, (112, 112))
 
 
+_ARCFACE_DST_112 = np.array(
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366], [41.5493, 92.3655], [70.7299, 92.2041]],
+    dtype=np.float32,
+)
+
+
+def _align_face_112(img: np.ndarray, kps: np.ndarray) -> np.ndarray:
+    """Pure OpenCV 5-point similarity alignment to 112x112 (bypasses broken skimage.transform)."""
+    src = np.asarray(kps[:5], dtype=np.float32)
+    M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST_112, method=cv2.LMEDS)
+    if M is None:
+        M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST_112)
+    if M is not None:
+        return cv2.warpAffine(img, M, (112, 112), borderValue=0.0)
+    return cv2.resize(img, (112, 112))
+
+
 class _FastBuffaloApp:
     """Lightweight drop-in replacement for FaceAnalysis that loads ONLY
     det_10g.onnx (detection) and w600k_r50.onnx (recognition) in parallel
