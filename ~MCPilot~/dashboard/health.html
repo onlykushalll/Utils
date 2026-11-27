@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCPilot Tunnel Health</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/health.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="brand-glyph">M</span>
+          <i class="brand-pulse" id="brandDot"></i>
+        </div>
+        <div>
+          <p class="eyebrow">TUNNEL HEALTH · LIVE TELEMETRY</p>
+          <h1>Tunnel, <em>live.</em></h1>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="top-live-pill" id="liveChip">
+          <i class="live-dot" id="liveDot"></i>
+          <span id="liveChipText">Checking…</span>
+        </span>
+        <a class="secondary-button" href="/health?format=json">Raw JSON</a>
+        <a class="primary-button" href="/app">Control Room →</a>
+      </div>
+    </header>
+
+    <section class="surface hero-card" aria-live="polite">
+      <div class="hero-head">
+        <div class="pill-strip">
+          <span class="pill pill-status" id="overallBadge">Checking Tunnel…</span>
+          <span class="pill pill-route" id="routeBadge">Route: Detecting</span>
+          <span class="pill pill-proto" id="tunnelProtoBadge">Conduits: --</span>
+          <span class="pill pill-build" id="buildBadge">Build --</span>
+        </div>
+        <p class="hero-subline" id="headlineText">Synchronizing Cloudflare tunnel state &amp; real tool traffic…</p>
+      </div>
+
+      <div class="bridge-stage" aria-label="Live tunnel & real tool call transfer visualization">
+        <svg class="bridge-svg" id="bridgeSvg" viewBox="0 0 820 156" role="img" aria-label="AI Clients through Cloudflare Tunnel Edge to MCPilot Origin">
+          <defs>
+            <linearGradient id="conduitGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#147a78"></stop>
+              <stop offset="50%" stop-color="#258164"></stop>
+              <stop offset="100%" stop-color="#147a78"></stop>
+            </linearGradient>
+          </defs>
+          <g id="conduitGroup"></g>
+          <g id="flightLayer"></g>
+
+          <g transform="translate(110,78)">
+            <circle r="30" class="node-halo" id="clientHalo"></circle>
+            <rect x="-54" y="-24" width="108" height="48" rx="12" class="node-box"></rect>
+            <text y="-3" class="node-title">AI CLIENTS</text>
+            <text y="13" class="node-meta">Claude · Cursor · curl</text>
+          </g>
+
+          <g transform="translate(410,78)">
+            <circle r="34" class="node-halo node-halo-edge" id="edgeHalo"></circle>
+            <rect x="-74" y="-27" width="148" height="54" rx="14" class="node-box node-box-edge"></rect>
+            <circle cx="-54" cy="-9" r="4" class="edge-status-dot" id="edgeNodeDot"></circle>
+            <text y="-4" class="node-title node-title-light" id="middleNodeLabel">CLOUDFLARE EDGE</text>
+            <text y="13" class="node-meta node-meta-light" id="conduitLabel">checking links…</text>
+          </g>
+
+          <g transform="translate(710,78)">
+            <circle r="30" class="node-halo node-halo-core" id="originHalo"></circle>
+            <rect x="-56" y="-24" width="112" height="48" rx="12" class="node-box"></rect>
+            <text y="-3" class="node-title">MCPILOT</text>
+            <text y="13" class="node-meta" id="originMeta">Origin :7878</text>
+          </g>
+        </svg>
+
+        <div class="stage-status-bar">
+          <span class="stage-indicator" id="activitySummary">
+            <i class="idle-pulse" id="activityDot"></i>
+            <span id="activityText">Tunnel ready · Waiting for real tool calls</span>
+          </span>
+          <span class="stage-clock" id="lastProbeTime">Last probe: --</span>
+        </div>
+      </div>
+
+      <div class="metrics-strip">
+        <div class="metric-cell">
+          <span class="metric-label">PROCESS UPTIME</span>
+          <strong class="metric-value" id="uptimeValue">—</strong>
+          <small class="metric-foot">Live 1s host timer</small>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">EDGE / PROBE RTT</span>
+          <strong class="metric-value" id="rttValue">—</strong>
+          <small class="metric-foot" id="canaryValue">Edge canary: —</small>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">TUNNEL CONDUITS</span>
+          <strong class="metric-value" id="conduitsMetric">—</strong>
+          <small class="metric-foot" id="protocolMetric">Protocol: —</small>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">TOOL TRANSFERS</span>
+          <strong class="metric-value" id="transfersMetric">0</strong>
+          <small class="metric-foot" id="activeCallsMetric">0 active in flight</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="lower-grid">
+      <article class="surface feed-card">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">ACTUAL TRAFFIC ONLY</p>
+            <h2>Live Tool Transfers</h2>
+          </div>
+          <span class="head-chip" id="toolsBadge">-- tools registered</span>
+        </div>
+        <div class="transfer-feed" id="transferFeed">
+          <div class="feed-empty">Listening for real tool calls from connected AIs or Control Room…</div>
+        </div>
+      </article>
+
+      <article class="surface json-card">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">CLI / CURL RESPONSE</p>
+            <h2>Raw <code>/health</code> JSON</h2>
+          </div>
+          <div class="mini-actions">
+            <button id="copyCurlBtn" class="mini-button" type="button">Copy curl</button>
+            <button id="copyJsonBtn" class="mini-button" type="button">Copy JSON</button>
+          </div>
+        </div>
+        <pre id="jsonPreview" class="json-pre">{ "status": "probing" }</pre>
+      </article>
+    </section>
+  </main>
+
+  <script src="/assets/health.js"></script>
+</body>
+</html>

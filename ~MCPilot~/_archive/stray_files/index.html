@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Prime Number Generator</title>
+    <link rel="stylesheet" href="styles.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <h1 class="title">Prime Number Generator</h1>
+            <p class="subtitle">Discover the beauty of prime numbers with interactive visualization</p>
+        </header>
+
+        <main class="main-content">
+            <div class="control-panel">
+                <div class="input-group">
+                    <label for="primeCount" class="input-label">Number of Primes:</label>
+                    <input type="number" id="primeCount" class="input-field" value="20" min="1" max="1000">
+                </div>
+                
+                <div class="input-group">
+                    <label for="maxNumber" class="input-label">Check up to:</label>
+                    <input type="number" id="maxNumber" class="input-field" value="100" min="2" max="10000">
+                </div>
+
+                <div class="button-group">
+                    <button id="generateBtn" class="btn btn-primary">Generate Primes</button>
+                    <button id="clearBtn" class="btn btn-secondary">Clear</button>
+                    <button id="downloadBtn" class="btn btn-accent">Download List</button>
+                </div>
+
+                <div class="options">
+                    <label class="checkbox-label">
+                        <input type="checkbox" id="showAnimation" checked>
+                        <span>Enable animations</span>
+                    </label>
+                    <label class="checkbox-label">
+                        <input type="checkbox" id="showVisualization" checked>
+                        <span>Show visualization</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="results-section">
+                <div class="stats-panel">
+                    <div class="stat-item">
+                        <span class="stat-label">Total Primes:</span>
+                        <span id="totalPrimes" class="stat-value">0</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-label">Last Prime:</span>
+                        <span id="lastPrime" class="stat-value">-</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-label">Sum:</span>
+                        <span id="primeSum" class="stat-value">0</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-label">Average:</span>
+                        <span id="primeAverage" class="stat-value">0</span>
+                    </div>
+                </div>
+
+                <div class="visualization" id="visualization">
+                    <h3>Prime Number Distribution</h3>
+                    <div id="primeChart" class="prime-chart"></div>
+                </div>
+
+                <div class="prime-list" id="primeList">
+                    <h3>Prime Numbers List</h3>
+                    <div id="primesContainer" class="primes-container"></div>
+                </div>
+            </div>
+        </main>
+
+        <footer class="footer">
+            <p>&copy; 2024 Prime Number Generator | Built with modern web technologies</p>
+        </footer>
+    </div>
+
+    <div class="modal" id="loadingModal">
+        <div class="modal-content">
+            <div class="spinner"></div>
+            <p>Generating primes...</p>
+        </div>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>

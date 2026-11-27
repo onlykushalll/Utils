@@ -1,0 +1,141 @@
+"use strict";
+
+const http = require("http");
+
+function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
+  const wdBase = `http://127.0.0.1:${watchdogPort}`;
+  const _wdTunnelCache = { at: 0, inflight: null, data: null };
+
+  const LIVE_TRANSFER_MAX = 14;
+  let liveTransferSeq = 0;
+  const liveActiveCalls = new Map();
+  const liveRecentTransfers = [];
+
+  function getWatchdogStatus(timeoutMs = 1200) {
+    return new Promise(resolve => {
+      const request = http.get(`${wdBase}/status`, { timeout: timeoutMs }, response => {
+        let body = "";
+        response.on("data", chunk => { if (body.length < 65536) body += chunk; });
+        response.on("end", () => {
+          try {
+            if (response.statusCode !== 200) return resolve({ reachable: false });
+            resolve(Object.assign({ reachable: true }, JSON.parse(body)));
+          } catch { resolve({ reachable: false }); }
+        });
+      });
+      request.on("error", () => resolve({ reachable: false }));
+      request.on("timeout", () => { request.destroy(); resolve({ reachable: false }); });
+    });
+  }
+
+  function sanitizeTunnelPublic(wd) {
+    if (!wd || wd.reachable !== true || wd.tunnelEnabled !== true) return null;
+    const ready = wd.tunnel && wd.tunnel.ready;
+    const canary = wd.tunnel && wd.tunnel.canary;
+    return {
+      connected: !!(ready && ready.ok) && !!(wd.managedPids && wd.managedPids.tunnel),
+      protocol: (wd.tunnel && wd.tunnel.protocol) || null,
+      connections: ready && typeof ready.connections === "number" ? ready.connections : 0,
+      networkUp: wd.tunnel ? wd.tunnel.networkUp === true : null,
+      canaryOk: canary ? canary.ok === true : null,
+      canaryMs: canary && typeof canary.lastMs === "number" ? Math.round(canary.lastMs * 10) / 10 : null
+    };
+  }
+
+  function getPublicTunnelHealth(awaitFresh = false) {
+    const fresh = Date.now() - _wdTunnelCache.at < 3000;
+    if (fresh) return Promise.resolve(_wdTunnelCache.data);
+    if (!_wdTunnelCache.inflight) {
+      _wdTunnelCache.inflight = getWatchdogStatus(awaitFresh ? 350 : 120)
+        .then(wd => {
+          _wdTunnelCache.data = sanitizeTunnelPublic(wd);
+          _wdTunnelCache.at = Date.now();
+          return _wdTunnelCache.data;
+        })
+        .catch(() => _wdTunnelCache.data)
+        .finally(() => { _wdTunnelCache.inflight = null; });
+    }
+    return awaitFresh ? _wdTunnelCache.inflight : Promise.resolve(_wdTunnelCache.data);
+  }
+
+  function beginLiveTransfer(toolName, transport) {
+    const def = catalog.findToolDefinition(toolName);
+    const resolved = def ? def.name : String(toolName || "unknown").slice(0, 64);
+    const category = def ? catalog.describeToolCategory(def) : "Utilities";
+    liveTransferSeq += 1;
+    const seq = liveTransferSeq;
+    liveActiveCalls.set(seq, {
+      seq,
+      startedAt: Date.now(),
+      ts: new Date().toISOString(),
+      tool: resolved,
+      category,
+      transport: transport || "http"
+    });
+    return seq;
+  }
+
+  function endLiveTransfer(seq, okFlag, byteCount = 0) {
+    if (!seq) return;
+    const entry = liveActiveCalls.get(seq);
+    liveActiveCalls.delete(seq);
+    if (!entry) return;
+    liveRecentTransfers.unshift({
+      seq: entry.seq,
+      ts: new Date().toISOString(),
+      tool: entry.tool,
+      category: entry.category,
+      transport: entry.transport,
+      status: okFlag ? "ok" : "error",
+      ms: Math.max(1, Date.now() - entry.startedAt),
+      bytes: Math.max(0, Number(byteCount) || 0)
+    });
+    if (liveRecentTransfers.length > LIVE_TRANSFER_MAX) liveRecentTransfers.length = LIVE_TRANSFER_MAX;
+  }
+
+  function getLiveActivitySnapshot() {
+    const now = Date.now();
+    return {
+      totalCalls: liveTransferSeq,
+      activeCount: liveActiveCalls.size,
+      active: Array.from(liveActiveCalls.values()).map(item => ({
+        seq: item.seq,
+        tool: item.tool,
+        category: item.category,
+        transport: item.transport,
+        elapsedMs: Math.max(0, now - item.startedAt)
+      })),
+      recent: liveRecentTransfers.slice(0, LIVE_TRANSFER_MAX)
+    };
+  }
+
+  function postWatchdogAction(action) {
+    return new Promise(resolve => {
+      const request = http.request(`${wdBase}/${action}`, {
+        method: "POST",
+        timeout: 1800,
+        headers: { Authorization: "Bearer " + authToken, "Content-Length": "0" }
+      }, response => {
+        let body = "";
+        response.on("data", chunk => { if (body.length < 4096) body += chunk; });
+        response.on("end", () => resolve({ statusCode: response.statusCode, body }));
+      });
+      request.on("error", error => resolve({ error: error.message }));
+      request.on("timeout", () => { request.destroy(); resolve({ error: "The local watchdog did not respond." }); });
+      request.end();
+    });
+  }
+
+  return {
+    getWatchdogStatus,
+    sanitizeTunnelPublic,
+    getPublicTunnelHealth,
+    beginLiveTransfer,
+    endLiveTransfer,
+    getLiveActivitySnapshot,
+    restartManagedServer: () => postWatchdogAction("restart"),
+    stopManagedServices: () => postWatchdogAction("stop")
+  };
+}
+
+module.exports = { createHealthService };

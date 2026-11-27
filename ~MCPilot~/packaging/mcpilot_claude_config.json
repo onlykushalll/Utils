@@ -1,0 +1,37 @@
+{
+  "version": "4.4.0",
+  "tools": 103,
+  "categories": [
+    "Admin",
+    "Web",
+    "Files",
+    "Terminal",
+    "System",
+    "Utilities"
+  ],
+  "local_connection": {
+    "transport": "stdio",
+    "command": "node",
+    "args": [
+      "C:\\Users\\<WINDOWS_USER>\\OneDrive\\Documents\\Utils~\\MCPilot\\mcpilot.cjs"
+    ],
+    "credential_source": "The local .mcpilot-token file; do not add a token to this config."
+  },
+  "remote_connection": {
+    "transport": "streamable-http",
+    "url": "https://<YOUR_MCPILOT_HOST>/mcp",
+    "authentication": "OAuth 2.1 Authorization Code with PKCE (S256)",
+    "metadata": {
+      "protected_resource": "https://<YOUR_MCPILOT_HOST>/.well-known/oauth-protected-resource",
+      "authorization_server": "https://<YOUR_MCPILOT_HOST>/.well-known/oauth-authorization-server"
+    },
+    "scopes": ["read", "write", "admin"]
+  },
+  "security": {
+    "token_query_parameters": false,
+    "browser_session": "HttpOnly; SameSite=Strict",
+    "public_health_response": "Minimal",
+    "mutating_tool_retries": false,
+    "wildcard_credentialed_cors": false
+  }
+}

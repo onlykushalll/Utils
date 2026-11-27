@@ -1,0 +1,12 @@
+{
+  "protect": true,
+  "protectedPaths": [],
+  "allowPaths": [],
+  "commands": "block",
+  "allowCommands": [],
+  "maxRunning": 24,
+  "undo": { "enabled": true, "maxFileMB": 5, "keepDays": 7, "maxMB": 300 },
+  "audit": { "keepDays": 60 },
+  "staticKey": { "mode": "log", "cidrs": [] },
+  "alerts": { "url": "", "format": "ntfy", "heartbeatUrl": "" }
+}
