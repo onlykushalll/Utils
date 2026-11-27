@@ -1,9 +1,0 @@
-# Optional Cloudflare tunnel template. Copy to config.yml and fill in values
-# belonging to your own Cloudflare account before enabling remote access.
-tunnel: 00000000-0000-0000-0000-000000000000
-credentials-file: C:/Path/To/Your/cloudflared-credentials.json
-
-ingress:
-  - hostname: mcpilot.example.com
-    service: http://127.0.0.1:7878
-  - service: http_status:404
