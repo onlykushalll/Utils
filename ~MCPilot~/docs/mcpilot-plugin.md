@@ -40,7 +40,7 @@ Open `/app` on the MCPilot host and sign in. The dashboard exchanges the entered
 - `web_search` uses a keyless Bing RSS search and falls back to DuckDuckGo Instant Answer data. Availability depends on those public providers; MCPilot returns an error when neither yields usable results.
 - `web_fetch` reads public HTTP/HTTPS pages with bounded output. Private, local, reserved, and redirect-to-private destinations are blocked.
 - `http_request` supports API methods and headers for local or remote services. It requires the `admin` scope because it can access or change arbitrary services.
-- `capture_web_screenshot` requires `admin` scope because its browser can follow redirects and writes an image to the PC.
+- `web_screenshot` requires `admin` scope because its browser can follow redirects and writes an image to the PC. (`capture_web_screenshot` works as a backward-compatible alias.)
 
 ## Common API paths
 

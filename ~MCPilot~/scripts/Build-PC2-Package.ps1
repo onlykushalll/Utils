@@ -1,24 +1,44 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression
 
-$Workspace = $PSScriptRoot
-$PackageRoot = (Resolve-Path -LiteralPath (Join-Path $Workspace "MCPilot-Shareable")).Path
+$Workspace = Split-Path -Parent $PSScriptRoot
+$PackageRoot = Join-Path $Workspace "MCPilot-Shareable"
+if (-not (Test-Path -LiteralPath $PackageRoot -PathType Container)) { New-Item -ItemType Directory -Path $PackageRoot -Force | Out-Null }
+$PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
 $ArchivePath = Join-Path $Workspace "MCPilot-PC2.zip"
 $BuildPath = Join-Path $Workspace ("MCPilot-PC2." + [guid]::NewGuid().ToString("N") + ".building")
 
-Write-Host "Syncing canonical v4.0.0 files into package..." -ForegroundColor Cyan
+Write-Host "Syncing canonical files into package..." -ForegroundColor Cyan
+
+$PackagingDir = Join-Path $Workspace "packaging"
+if (Test-Path -LiteralPath $PackagingDir -PathType Container) {
+    Get-ChildItem -LiteralPath $PackagingDir -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $PackageRoot $_.Name) -Force
+    }
+}
 
 # 1. Sync canonical files from workspace to package
 $CanonicalFiles = @(
     "mcpilot.cjs", "mcpilot-oauth.cjs", "mcpilot-runtime.cjs", "watchdog.cjs", "StartMCPilot.ps1",
-    "StopMCPilot.ps1", "StartWatchdog.vbs", "AutoStartMCPilot.vbs", "Configure-Elevation.ps1", "README.md", "SETUP.md",
-    "mcpilot-plugin.md"
+    "StopMCPilot.ps1", "StartWatchdog.vbs", "README.md", "SETUP.md"
 )
 foreach ($Name in $CanonicalFiles) {
     $Source = Join-Path $Workspace $Name
     if (Test-Path -LiteralPath $Source -PathType Leaf) {
         Copy-Item -LiteralPath $Source -Destination (Join-Path $PackageRoot $Name) -Force
     }
+}
+if (Test-Path -LiteralPath (Join-Path $Workspace "scripts\Configure-Elevation.ps1")) {
+    Copy-Item -LiteralPath (Join-Path $Workspace "scripts\Configure-Elevation.ps1") -Destination (Join-Path $PackageRoot "Configure-Elevation.ps1") -Force
+}
+if (Test-Path -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md")) {
+    Copy-Item -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md") -Destination (Join-Path $PackageRoot "mcpilot-plugin.md") -Force
+}
+$NativeExe = Join-Path $Workspace "bin\mcpilot-native.exe"
+if (Test-Path -LiteralPath $NativeExe -PathType Leaf) {
+    $BinTarget = Join-Path $PackageRoot "bin"
+    if (-not (Test-Path -LiteralPath $BinTarget)) { New-Item -ItemType Directory -Path $BinTarget -Force | Out-Null }
+    Copy-Item -LiteralPath $NativeExe -Destination (Join-Path $BinTarget "mcpilot-native.exe") -Force
 }
 
 # 2. Sync dashboard files
@@ -59,8 +79,8 @@ try {
         
         # Exclude machine-local auth/config state. The PC 2 tunnel config and
         # credentials are intentionally retained in this PC 2-specific bundle.
-        if ($Name -in @(".mcpilot-token", ".mcpilot-config.json", ".mcpilot-peer.json", "peer.json", "mcpilot_claude_config.json") -or
-            $Name.StartsWith(".mcpilot-oauth-clients.json") -or
+        if ($Name -in @(".mcpilot-token", ".mcpilot-admin-hash", ".mcpilot-config.json", ".mcpilot-policy.json", ".mcpilot-peer.json", "peer.json", "mcpilot_claude_config.json") -or
+            $Name.StartsWith(".mcpilot-oauth-clients.json") -or $Name.StartsWith(".mcpilot-admin-hash.") -or
             $RelativePath.StartsWith("logs/") -or $Name.EndsWith(".part") -or $Name.EndsWith(".log") -or $Name.EndsWith(".tmp")) {
             continue
         }

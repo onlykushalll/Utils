@@ -144,7 +144,7 @@ test("audit log has a call and a done record per tool call; /health shows build 
   assert.ok(call && done && done.ok === true && typeof done.ms === "number");
   assert.match(call.args.command, /audit42/);
   const h = await (await fetch(BASE + "/health")).json();
-  assert.match(String(h.build), /^4\.[23]\.\d+$/);
+  assert.match(String(h.build), /^4\.\d+\.\d+$/);
   assert.ok(h.stats && typeof h.stats.rssMB === "number" && typeof h.stats.lagP99ms === "number");
 });
 

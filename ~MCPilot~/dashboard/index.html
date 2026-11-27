@@ -57,7 +57,7 @@
           <div class="node-name"><span class="node-avatar">PC</span><span><strong>This machine</strong><small id="sideNodeAddress">127.0.0.1</small></span></div>
           <div class="node-foot"><span id="sideVersion">MCPilot</span><span id="sideUptime">—</span></div>
         </div>
-        <button id="logoutButton" class="logout-button"><span>↪</span> Sign out</button>
+        <button id="logoutButton" class="logout-button" type="button"><span>↪</span> Sign out</button>
         <div class="sidebar-footer">MCPILOT <span id="sideBuild">4.0</span><span class="footer-mark">●</span></div>
       </aside>
 
@@ -69,8 +69,8 @@
             <div class="top-divider"></div>
             <div class="top-connection"><span class="status-indicator small" id="topStatusDot"></span><span id="topStatusText">Connecting</span></div>
             <button id="infoButton" class="icon-button info-button" type="button" aria-label="Copy AI connection info" title="AI setup & tool info">i</button>
-            <button id="preferencesButton" class="icon-button preferences-button" aria-label="Settings and security" title="Settings and security">⚙</button>
-            <button id="refreshButton" class="icon-button refresh-button" aria-label="Refresh status" title="Refresh status">↻</button>
+            <button id="preferencesButton" class="icon-button preferences-button" type="button" aria-label="Settings and security" title="Settings and security">⚙</button>
+            <button id="refreshButton" class="icon-button refresh-button" type="button" aria-label="Refresh status" title="Refresh status">↻</button>
           </div>
         </header>
 
@@ -78,7 +78,7 @@
           <section class="page active-page" id="page-overview" data-title="Overview">
             <div class="page-heading overview-heading">
               <div><p class="eyebrow">SYSTEM SNAPSHOT <span id="todayLabel"></span></p><h1>Control, <em>clearly.</em></h1><p class="heading-copy">A live view of the services and tools that keep MCPilot moving.</p></div>
-              <div class="heading-actions"><button class="secondary-button" data-navigate="activity"><span>≋</span> Activity</button><button class="primary-button compact" id="restartButton"><span>↻</span> Restart</button><button id="stopServicesButton" class="stop-services-button" type="button" hidden title="Stop MCPilot, its watchdog, and its managed tunnel">Stop</button></div>
+              <div class="heading-actions"><button class="secondary-button" type="button" data-navigate="activity"><span>≋</span> Activity</button><button class="primary-button compact" id="restartButton" type="button"><span>↻</span> Restart</button><button id="stopServicesButton" class="stop-services-button" type="button" hidden title="Stop MCPilot, its watchdog, and its managed tunnel">Stop</button></div>
             </div>
 
             <div class="signal-strip">
@@ -152,11 +152,11 @@
                   <div class="tool-detail-top"><div><div class="tool-category-tag" id="toolCategoryTag">SYSTEM</div><h2 id="toolName">Tool name</h2></div><span id="toolRiskBadge" class="risk-badge">READ ONLY</span></div>
                   <p id="toolDescription" class="tool-description"></p>
                   <div id="toolEffects" class="tool-effects" hidden><span>WHAT THIS CAN CHANGE</span><p id="toolEffectsText"></p></div>
-                  <div class="input-section-head"><div><span>INPUT PARAMETERS</span><small>Fields marked * are required</small></div><button class="text-button" id="toggleJsonButton">Advanced JSON</button></div>
+                  <div class="input-section-head"><div><span>INPUT PARAMETERS</span><small>Fields marked * are required</small></div><button class="text-button" id="toggleJsonButton" type="button">Advanced JSON</button></div>
                   <form id="toolForm" class="tool-form"></form>
                   <textarea id="toolJson" class="json-editor" spellcheck="false" aria-label="Tool arguments as JSON" hidden></textarea>
-                  <div class="tool-run-row"><span id="toolRunHint">Inputs are validated before execution.</span><button id="runToolButton" class="primary-button"><span>Run tool</span><span>↗</span></button></div>
-                  <div id="toolResultWrap" class="tool-result-wrap" hidden><div class="result-head"><span>RESULT</span><span id="resultDuration">—</span><button id="copyResult" class="text-button">Copy</button></div><pre id="toolResult" class="tool-result"></pre></div>
+                  <div class="tool-run-row"><span id="toolRunHint">Inputs are validated before execution.</span><button id="runToolButton" class="primary-button" type="button"><span>Run tool</span><span>↗</span></button></div>
+                  <div id="toolResultWrap" class="tool-result-wrap" hidden><div class="result-head"><span>RESULT</span><span id="resultDuration">—</span><button id="copyResult" class="text-button" type="button">Copy</button></div><pre id="toolResult" class="tool-result"></pre></div>
                 </div>
               </section>
             </div>
@@ -263,10 +263,10 @@
             <div class="page-heading"><div><p class="eyebrow">ACCESS & PRIVILEGES</p><h1>Security <em>desk.</em></h1><p class="heading-copy">Review the active browser session and privilege state for this MCPilot process.</p></div></div>
             <div class="security-grid">
               <section class="surface security-card"><div class="section-kicker"><span class="kicker-icon">⛨</span> SESSION STATUS</div><div class="security-status"><span class="security-emblem">✓</span><div><small>AUTHENTICATED SESSION</small><strong id="sessionState">Active</strong><p>Browser access uses a server-managed, HttpOnly session cookie. The MCPilot key is not stored in page storage.</p></div></div><div class="detail-list"><div><span>Session transport</span><strong>HttpOnly · SameSite</strong></div><div><span>Credential storage</span><strong>Local protected file</strong></div><div><span>Token value</span><strong>Never displayed</strong></div></div></section>
-              <section class="surface security-card privilege-card"><div class="section-kicker"><span class="kicker-icon">⚑</span> ADMIN PRIVILEGES</div><div class="privilege-header"><div><small>PROCESS ELEVATION MODE</small><strong id="adminStatus">Checking…</strong></div><span class="admin-badge" id="adminBadge">—</span></div><p class="privilege-copy">Admin mode permits selected system and account operations. Enable it only for a task that needs elevation, then turn it off when finished.</p><button id="adminToggleButton" class="secondary-button full-button">Check admin mode</button><div class="warning-note"><span>!</span><span>High-impact tools ask for confirmation before execution.</span></div></section>
+              <section class="surface security-card privilege-card"><div class="section-kicker"><span class="kicker-icon">⚑</span> ADMIN PRIVILEGES</div><div class="privilege-header"><div><small>PROCESS ELEVATION MODE</small><strong id="adminStatus">Checking…</strong></div><span class="admin-badge" id="adminBadge">—</span></div><p class="privilege-copy">Admin mode permits selected system and account operations. Enable it only for a task that needs elevation, then turn it off when finished.</p><button id="adminToggleButton" class="secondary-button full-button" type="button">Check admin mode</button><div class="warning-note"><span>!</span><span>High-impact tools ask for confirmation before execution.</span></div></section>
             </div>
             <section class="surface security-basics"><div class="section-kicker"><span class="kicker-icon">⌁</span> SECURITY POSTURE</div><div class="posture-grid"><div><span class="posture-mark ok">✓</span><strong>HTTP routes require authentication</strong><p>Tool calls and file operations are protected.</p></div><div><span class="posture-mark ok">✓</span><strong>Public health is minimal</strong><p>Only basic service availability is shared.</p></div><div><span class="posture-mark ok">✓</span><strong>Browser login uses a session</strong><p>The token is not embedded in dashboard assets.</p></div></div></section>
-            <section class="surface oauth-clients-card"><div class="oauth-clients-heading"><div><div class="section-kicker"><span class="kicker-icon">⌘</span> CONNECTED OAUTH CLIENTS</div><p>Review registered clients. Revoking one immediately invalidates its current access and refresh tokens.</p></div><button id="refreshOAuthClients" class="secondary-button">Refresh list</button></div><div id="oauthClientsList" class="oauth-clients-list"><div class="oauth-client-empty">Loading registered clients…</div></div></section>
+            <section class="surface oauth-clients-card"><div class="oauth-clients-heading"><div><div class="section-kicker"><span class="kicker-icon">⌘</span> CONNECTED OAUTH CLIENTS</div><p>Review registered clients. Revoking one immediately invalidates its current access and refresh tokens.</p></div><button id="refreshOAuthClients" class="secondary-button" type="button">Refresh list</button></div><div id="oauthClientsList" class="oauth-clients-list"><div class="oauth-client-empty">Loading registered clients…</div></div></section>
           </section>
 
           <section class="preferences-page" id="page-settings" data-title="Settings">
@@ -327,6 +327,20 @@
         <h2 id="confirmTitle">Confirm action</h2>
         <p id="confirmMessage" class="confirm-message"></p>
         <div class="confirm-actions"><button class="secondary-button" value="cancel">Cancel</button><button id="confirmAccept" class="danger-button" value="confirm">Continue</button></div>
+      </form>
+    </dialog>
+    <dialog id="adminPassDialog" class="confirm-dialog" aria-labelledby="adminPassTitle">
+      <form id="adminPassForm" method="dialog" class="confirm-content" autocomplete="off">
+        <div class="confirm-mark">⚑</div>
+        <p class="eyebrow">ELEVATED PRIVILEGE GATE</p>
+        <h2 id="adminPassTitle">Enter admin password</h2>
+        <p class="confirm-message">Admin mode unlocks elevated commands and privileged system changes. Enter the admin password to proceed.</p>
+        <div class="input-with-icon admin-pass-wrap">
+          <span class="lock-icon" aria-hidden="true">◆</span>
+          <input id="adminPassInput" name="admin_unlock_code" type="text" class="secret-entry" autocomplete="one-time-code" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="Admin password">
+          <button id="revealAdminPass" class="icon-button reveal-button" type="button" aria-label="Show admin password">Show</button>
+        </div>
+        <div class="confirm-actions"><button id="adminPassCancel" class="secondary-button" type="button">Cancel</button><button id="adminPassSubmit" class="danger-button" type="submit">Enable admin mode</button></div>
       </form>
     </dialog>
     <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>

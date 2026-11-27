@@ -1,6 +1,6 @@
 # MCPilot
 
-MCPilot is a Windows-first MCP server with local tools, streaming file transfer, OAuth 2.1 authorization, and a lightweight browser control room. Build **4.3.0** exposes 99 tools over stdio and Streamable HTTP (supporting `?profile=core`, `?toolsets=`, `search_tools`, JSON-RPC batch arrays, and warm PowerShell pooling), including separate `terminal_powershell`, `terminal_cmd`, `terminal_execute_command`, and `desktop_launch_process` tools alongside `web_search` and `web_fetch`.
+MCPilot is a Windows-first MCP server with local tools, a native Rust Win32 accelerator (`bin/mcpilot-native.exe`), streaming file transfer, OAuth 2.1 authorization, and a lightweight browser control room. Build **4.4.0** exposes 103 tools over stdio and Streamable HTTP (supporting `?profile=core`, `?toolsets=`, `search_tools`, JSON-RPC batch arrays, `unlimited: true` uncapped reads, and warm PowerShell + Rust pooling), including separate `terminal_powershell`, `terminal_cmd`, `terminal_execute_command`, and `desktop_launch_process` tools alongside `web_search` and `web_fetch`.
 
 ## Control room
 
@@ -9,16 +9,17 @@ Open `http://127.0.0.1:7878/app` on this machine. For another device on your pri
 The control room has four main areas: **Home**, **Tools**, **PC2**, and **Activity**. A compact Settings menu contains security and configuration controls. It includes:
 
 - Live server and watchdog status, plus the Cloudflare tunnel state
-- Searchable 97-tool catalog with schema-based inputs and confirmation for actions that change the PC
+- Searchable 103-tool catalog with schema-based inputs and confirmation for actions that change the PC
 - One PC2 workspace for remote calls, connection status, and verified file sending/receiving
 - Recent activity and server logs
 - Settings for browser origins, upload limits, request logging, and log rotation
 - Subtle status and progress motion that respects reduced-motion preferences
 
-Run `node mcpilot.cjs --self-check` to verify that all 99 registered tools have handlers and valid required-field schemas. Legacy tool names (`terminal_powershell_run`, `shell_execute`, `capture_web_screenshot`, `run_shell`, etc.) remain supported transparently as aliases. The catalog consolidates duplicate scrapers and keeps clean domain separation (`terminal_*`, `desktop_*`, `file_*`, `web_*`, `system_*`, `utils_*`, `admin_*`). `web_search` and `web_fetch` are built in, need no separate server process, and block private or reserved network targets. Background process output is capped at 256 KiB per process so a long-running command cannot grow MCPilot's memory without limit.
+Run `node mcpilot.cjs --self-check` to verify that all 103 registered tools have handlers and valid required-field schemas. Legacy tool names (`terminal_powershell_run`, `shell_execute`, `capture_web_screenshot`, `run_shell`, etc.) remain supported transparently as aliases. The catalog consolidates duplicate scrapers and keeps clean domain separation (`terminal_*`, `desktop_*`, `file_*`, `web_*`, `system_*`, `utils_*`, `admin_*`). `web_search` and `web_fetch` are built in, need no separate server process, and block private or reserved network targets. Background process output is capped at 256 KiB per process so a long-running command cannot grow MCPilot's memory without limit.
 
-- **Optional Zero-UAC Elevation:** Run `Configure-Elevation.ps1` once from an Administrator PowerShell prompt if you want `MCPilot_Watchdog` to launch elevated (`RunLevel Highest`) without recurring UAC popups when `toggle_admin_mode` or `elevated: true` is used.
-- **Anti-Autofill Security:** Both `/app` login and `/authorize` OAuth consent disable saved browser password prefill (`autocomplete="one-time-code"` with CSS dot masking) so the master key is never silently pre-populated into consent forms.
+- **Optional Zero-UAC Elevation:** Run `scripts\Configure-Elevation.ps1` once from an Administrator PowerShell prompt if you want `MCPilot_Watchdog` to launch elevated (`RunLevel Highest`) without recurring UAC popups.
+- **Salted Admin Password Gate & Anti-Autofill Security:** When `.mcpilot-admin-hash` (salted `scrypt` hash) is present, enabling `toggle_admin_mode` requires the admin password guarded by progressive global and per-IP brute-force lockout. Both `/app` login, admin unlock, and `/authorize` OAuth consent disable browser password autofill (`autocomplete="one-time-code"` with CSS dot masking).
+- **Zero-Throttle Valid Calls + Perimeter Rate Limits:** Valid authenticated `/mcp` and `/api/call` tool requests have zero per-call rate throttling, while authentication/OAuth/unauthenticated endpoints enforce strict Host header validation (`421`), sliding-window rate limits (`429 Retry-After`), IP lockouts (including loopback), SSRF guards, and self-file overwrite protection.
 
 ## Start and stop
 
@@ -70,12 +71,14 @@ HTTP requests use `Authorization: Bearer <MCPILOT_KEY>`. Do not put credentials 
 
 `MCPilot-Shareable.zip` is intended for a separate machine. `MCPilot-Shareable/SETUP.bat` creates a new per-machine key, restricts it to the current Windows account and SYSTEM, registers one limited-privilege logon task, and starts MCPilot without opening the UI. The ZIP excludes machine-specific keys, PC2 profiles, OAuth registrations, logs, and Cloudflare credentials. Configure tunnel credentials on the destination PC only if remote access is needed.
 
-## Project files
+## Project structure
 
-- `mcpilot.cjs` — MCP server, tool registry, HTTP APIs, logging, and transfer handlers
-- `mcpilot-oauth.cjs` — OAuth 2.1 registration, consent, PKCE, and token handling
-- `watchdog.cjs` — local process supervisor and authenticated restart endpoint
-- `dashboard/` — control room and OAuth consent screen
-- `Build-ShareablePackage.ps1` — creates the portable ZIP while excluding local credentials and runtime state
-- `logs/` — local server and watchdog logs
-- `_archive/` — prior snapshots retained for recovery
+- `mcpilot.cjs`, `mcpilot-runtime.cjs`, `mcpilot-oauth.cjs`, `watchdog.cjs` — core MCP server, warm PS/Rust execution runtime, OAuth 2.1 handler, and self-healing process supervisor
+- `native/` & `bin/mcpilot-native.exe` — zero-dependency Rust Win32 native worker (sub-millisecond window, app, clipboard, display, taskbar, input, screenshot & process listing ops)
+- `dashboard/` — control room UI and OAuth consent screen
+- `scripts/` — `Build-ShareablePackage.ps1`, `Build-PC2-Package.ps1`, `Configure-Elevation.ps1`, `Harden-Windows.ps1`, `Rotate-McpilotKey.ps1`, `Restore-McpilotUndo.ps1`, `Smoke-AllTools.ps1`, `Force_Shutdown_PC2.bat`
+- `packaging/` — portable & PC2 installer templates (`SETUP.bat`, `START.bat`, `STOP.bat`, `DEPLOY.bat`, `config.example.yml`, `mcpilot_claude_config.json`)
+- `docs/` — [mcpilot-plugin.md](docs/mcpilot-plugin.md) & architecture notes
+- `tests/` — contract, OAuth origin, v4.2, v4.3, and v4.4 red-team security + native test suites
+- `logs/` — local server, watchdog, audit JSONL, and incident logs (gitignored)
+- `_archive/` — legacy snapshots & patch archive

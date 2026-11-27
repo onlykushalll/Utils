@@ -678,6 +678,7 @@ body { background: #e8eeeb; }
 .info-copy-row b { margin-left: auto; color: #33816c; font-size: 10px; }
 .info-preview { max-height: 220px; overflow: auto; margin: 14px 16px 17px; padding: 12px 14px; border: 1px solid #e3ece7; border-radius: 12px; color: #5d746d; background: #f1f6f3; font: 10px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .confirm-dialog { border-radius: 18px; }
+.admin-pass-wrap { margin-bottom: 14px; }
 .toast { border-radius: 12px; }
 @media (max-width: 850px) {
   .app-shell { width: calc(100% - 20px); min-height: calc(100vh - 20px); margin: 10px auto; border-radius: 20px; }

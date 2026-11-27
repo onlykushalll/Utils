@@ -12,7 +12,7 @@ const IS_WIN = process.platform === "win32";
 const als = new AsyncLocalStorage();
 const SSE_KEEPALIVE_MS = Number(process.env.MCPILOT_SSE_KEEPALIVE_MS) || 15000;
 const SSE_SWITCH_MS = Number(process.env.MCPILOT_SSE_SWITCH_MS) || 8000;
-const MAX_RESULT_CHARS = 90000;
+const MAX_RESULT_CHARS = 256000;
 const MAX_BUFFER = 256 * 1024;
 const RETAIN_MS = 15 * 60 * 1000;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -63,7 +63,7 @@ function appendOutput(s, text) {
 
 function startSession(command, opts = {}) {
   const runningNow = [...sessions.values()].filter(x => !x.exited).length;
-  const maxRunning = Number(getPolicy().maxRunning) || 64;
+  const maxRunning = Number(getPolicy().maxRunning) || 128;
   if (runningNow >= maxRunning) throw new Error("Too many running processes (" + runningNow + "/" + maxRunning + "). Use list_sessions and force_terminate to clean up.");
   const shell = IS_WIN ? pickShell(command, opts.shell) : "bash";
   const stdio = [opts.interactive ? "pipe" : "ignore", "pipe", "pipe"];
@@ -244,6 +244,8 @@ function editFile(file, oldStr, newStr, expected) {
 }
 
 function readFileCapped(p, { maxBytes = 60000, offset = 0 } = {}) {
+  const secErr = secretReadPolicy("read", p);
+  if (secErr) return { ok: false, error: secErr };
   const st = fs.statSync(p);
   if (st.isDirectory()) return { ok: false, error: "Is a directory" };
   const fd = fs.openSync(p, "r");
@@ -261,7 +263,10 @@ function readFileCapped(p, { maxBytes = 60000, offset = 0 } = {}) {
 function capResult(result) {
   try {
     if (!result || !Array.isArray(result.content)) return result;
-    const cap = Number(getContext().maxResultChars) || Number(getPolicy().maxResultChars) || MAX_RESULT_CHARS;
+    const ctx = getContext();
+    const polCap = getPolicy().maxResultChars;
+    if (ctx.unlimited === true || ctx.maxResultChars === 0 || polCap === 0) return result;
+    const cap = Number(ctx.maxResultChars) || Number(polCap) || MAX_RESULT_CHARS;
     if (!(cap > 0)) return result;
     let total = 0;
     const content = result.content.map(c => {
@@ -437,6 +442,91 @@ function runPsPooled(script, timeoutMs = 120000) {
   });
 }
 
+// Persistent warm Rust native Win32 worker (sub-millisecond IPC for UI/Win32/clipboard/screenshot/processes).
+let _nativeProc = null;
+let _nativeSeq = 0;
+let _nativeBuf = "";
+const _nativePending = new Map();
+
+function nativeBinaryPath() {
+  const candidate = process.env.MCPILOT_NATIVE_BIN || path.join(__dirname, "bin", "mcpilot-native.exe");
+  return IS_WIN && fs.existsSync(candidate) ? candidate : null;
+}
+
+function hasNativeHelper() {
+  return !!nativeBinaryPath();
+}
+
+function resetNativeWorker(reason = "Native worker restarted.") {
+  if (_nativeProc) {
+    const p = _nativeProc;
+    _nativeProc = null;
+    try { p.stdin.destroy(); } catch {}
+    if (p.pid) killProcessTree(p.pid);
+  }
+  _nativeBuf = "";
+  for (const [id, entry] of _nativePending) {
+    clearTimeout(entry.timer);
+    _nativePending.delete(id);
+    entry.reject(new Error(reason));
+  }
+}
+process.once("exit", () => resetNativeWorker("Process exiting."));
+
+function ensureNativeWorker() {
+  if (_nativeProc && _nativeProc.exitCode === null && !_nativeProc.killed) return _nativeProc;
+  const bin = nativeBinaryPath();
+  if (!bin) return null;
+  const child = spawn(bin, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    _nativeBuf += chunk;
+    let idx;
+    while ((idx = _nativeBuf.indexOf("\n")) >= 0) {
+      const line = _nativeBuf.slice(0, idx).trim();
+      _nativeBuf = _nativeBuf.slice(idx + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        const entry = _nativePending.get(msg.id);
+        if (!entry) continue;
+        _nativePending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.ok) entry.resolve(msg.data);
+        else entry.reject(new Error(msg.error || "Native Win32 operation failed."));
+      } catch {}
+    }
+  });
+  child.on("exit", () => {
+    if (_nativeProc === child) resetNativeWorker("Native Win32 worker exited unexpectedly.");
+  });
+  child.stdin.on("error", () => {});
+  _nativeProc = child;
+  return child;
+}
+
+function runNative(op, args = {}, timeoutMs = 15000) {
+  const child = ensureNativeWorker();
+  if (!child) return Promise.reject(new Error("mcpilot-native.exe unavailable"));
+  return new Promise((resolve, reject) => {
+    const id = ++_nativeSeq;
+    const timer = setTimeout(() => {
+      _nativePending.delete(id);
+      resetNativeWorker("Native Win32 operation timed out.");
+      reject(new Error("Native Win32 operation timed out."));
+    }, Math.max(500, timeoutMs));
+    if (timer.unref) timer.unref();
+    _nativePending.set(id, { resolve, reject, timer });
+    try {
+      child.stdin.write(JSON.stringify({ id, op, args: args || {} }) + "\n");
+    } catch (e) {
+      clearTimeout(timer);
+      _nativePending.delete(id);
+      reject(e);
+    }
+  });
+}
+
 // powershell.exe -File with a tree-kill on timeout (execFile's own timeout only kills the parent).
 function runPsFile(tmpFile, options, timeoutMs) {
   return new Promise(resolve => {
@@ -450,19 +540,23 @@ function runPsFile(tmpFile, options, timeoutMs) {
   });
 }
 
+const SENSITIVE_ARG_KEYS = new Set(["password", "admin_password", "token", "remote_token", "client_secret", "oauth_access_key", "access_key", "secret"]);
 function auditSummary(args) {
   try {
     const a = args || {}, out = {};
     for (const k of ["command", "path", "file_path", "url", "pid", "name", "tool", "host", "action", "pattern", "target"]) {
-      if (a[k] !== undefined) out[k] = String(typeof a[k] === "string" ? a[k] : JSON.stringify(a[k])).replace(/\s+/g, " ").slice(0, 160);
+      if (a[k] !== undefined && !SENSITIVE_ARG_KEYS.has(k)) {
+        out[k] = String(typeof a[k] === "string" ? a[k] : JSON.stringify(a[k])).replace(/\s+/g, " ").slice(0, 160);
+      }
     }
+    if (a.password !== undefined || a.admin_password !== undefined) out.hasPassword = true;
     if (Array.isArray(a.paths)) out.paths = a.paths.slice(0, 5).map(String);
     return out;
   } catch { return {}; }
 }
 
-// ================= 4.3 additions =================
-const BUILD = "4.3.0";
+// ================= 4.4 additions =================
+const BUILD = "4.4.0";
 const _lag = monitorEventLoopDelay({ resolution: 20 });
 _lag.enable();
 function stats() {
@@ -501,9 +595,43 @@ function pathPolicy(op, target) {
   const home = os.homedir();
   const osDirs = [process.env.SystemRoot || "C:\\Windows", process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
   for (const r of osDirs) if (inside(low, normPath(r))) return "Refused: " + op + " inside " + r + ". The owner can allow it with allowPaths in .mcpilot-policy.json.";
-  for (const s of [path.join(home, ".ssh"), path.join(home, ".cloudflared")]) if (inside(low, normPath(s))) return "Refused: " + op + " inside " + s + " (credentials).";
+  for (const s of [path.join(home, ".ssh"), path.join(home, ".cloudflared"), path.join(home, ".mcpilot")]) if (inside(low, normPath(s))) return "Refused: " + op + " inside " + s + " (credentials).";
+  if (!pol.allowSelfEdit) {
+    const selfRoot = normPath(__dirname);
+    if (inside(low, selfRoot) && low !== selfRoot) {
+      const rel = low.slice(selfRoot.length + 1);
+      const base = path.basename(low);
+      if (/^\.mcpilot-/i.test(base) || ["credentials.json", "config.yml", "peer.json", "mcpilot.cjs", "mcpilot-runtime.cjs", "mcpilot-oauth.cjs", "watchdog.cjs", "startmcpilot.ps1", "stopmcpilot.ps1", "startwatchdog.vbs", "cloudflared.exe", ".gitignore"].includes(base) ||
+          /^(bin|dashboard|native|packaging|scripts|tests|docs)(?:\\|$)/i.test(rel)) {
+        return "Refused: " + op + " on protected MCPilot core/credential path " + abs + ".";
+      }
+    }
+  }
   const folders = [process.env.ProgramData, path.parse(abs).root + "Users", home, path.join(home, "Documents"), path.join(home, "Desktop"), path.join(home, "Downloads"), path.join(home, "AppData"), path.join(home, "OneDrive"), __dirname, ...(pol.protectedPaths || [])].filter(Boolean);
   for (const f of folders) if (low === normPath(f)) return "Refused: " + op + " on the protected folder " + abs + " itself (files inside it can still be changed).";
+  return null;
+}
+
+function secretReadPolicy(op, target) {
+  if (!target) return null;
+  const pol = getPolicy();
+  if (pol.protect === false || pol.allowSecretRead === true) return null;
+  const abs = path.resolve(String(target));
+  const low = normPath(abs);
+  const home = os.homedir();
+  for (const s of [path.join(home, ".ssh"), path.join(home, ".cloudflared"), path.join(home, ".mcpilot")]) {
+    if (inside(low, normPath(s))) return "Refused: " + op + " on protected credential directory " + abs + ".";
+  }
+  const selfRoot = normPath(__dirname);
+  if (inside(low, selfRoot) && low !== selfRoot) {
+    const rel = low.slice(selfRoot.length + 1);
+    const base = path.basename(low);
+    if (/^\.mcpilot-(token|admin-hash|oauth-clients|peer|config|policy)/i.test(base) ||
+        ["credentials.json", "config.yml", "peer.json", "mcpilot_claude_config.json"].includes(base) ||
+        /^mcpilot-shareable(?:\\|$)/i.test(rel)) {
+      return "Refused: " + op + " on protected secret/credential file " + abs + ".";
+    }
+  }
   return null;
 }
 function protectedPid(pid) { return pid === process.pid || pid === process.ppid; }
@@ -625,4 +753,4 @@ function filterToolDefs(list, categoryFn) {
   return filtered;
 }
 
-module.exports = { BUILD, PS_BOM, psArgs, getPolicy, pathPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, runCommand, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, auditSummary };
+module.exports = { BUILD, PS_BOM, psArgs, getPolicy, pathPolicy, secretReadPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, runCommand, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, hasNativeHelper, runNative, resetNativeWorker, auditSummary };

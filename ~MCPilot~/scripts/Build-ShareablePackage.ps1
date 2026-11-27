@@ -1,24 +1,43 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression
 
-$Workspace = $PSScriptRoot
-$PackageRoot = (Resolve-Path -LiteralPath (Join-Path $Workspace "MCPilot-Shareable")).Path
+$Workspace = Split-Path -Parent $PSScriptRoot
+$PackageRoot = Join-Path $Workspace "MCPilot-Shareable"
+if (-not (Test-Path -LiteralPath $PackageRoot -PathType Container)) { New-Item -ItemType Directory -Path $PackageRoot -Force | Out-Null }
+$PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
 $ArchivePath = Join-Path $Workspace "MCPilot-Shareable.zip"
 $BuildPath = Join-Path $Workspace ("MCPilot-Shareable." + [guid]::NewGuid().ToString("N") + ".building")
 if ((Split-Path -Parent $ArchivePath) -ne $Workspace -or (Split-Path -Parent $BuildPath) -ne $Workspace) {
     throw "Package paths must remain inside the MCPilot project directory."
 }
 
-# Keep the portable package in sync with the reviewed canonical source.
+# Sync templates from packaging/, canonical runtime from root, docs, scripts, and native binary.
+$PackagingDir = Join-Path $Workspace "packaging"
+if (Test-Path -LiteralPath $PackagingDir -PathType Container) {
+    Get-ChildItem -LiteralPath $PackagingDir -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $PackageRoot $_.Name) -Force
+    }
+}
 $CanonicalFiles = @(
     "mcpilot.cjs", "mcpilot-oauth.cjs", "mcpilot-runtime.cjs", "watchdog.cjs", "StartMCPilot.ps1",
-    "StopMCPilot.ps1", "StartWatchdog.vbs", "Configure-Elevation.ps1", "README.md", "SETUP.md",
-    "mcpilot-plugin.md"
+    "StopMCPilot.ps1", "StartWatchdog.vbs", "README.md", "SETUP.md"
 )
 foreach ($Name in $CanonicalFiles) {
     $Source = Join-Path $Workspace $Name
     if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "Canonical package source is missing: $Name" }
     Copy-Item -LiteralPath $Source -Destination (Join-Path $PackageRoot $Name) -Force
+}
+if (Test-Path -LiteralPath (Join-Path $Workspace "scripts\Configure-Elevation.ps1")) {
+    Copy-Item -LiteralPath (Join-Path $Workspace "scripts\Configure-Elevation.ps1") -Destination (Join-Path $PackageRoot "Configure-Elevation.ps1") -Force
+}
+if (Test-Path -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md")) {
+    Copy-Item -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md") -Destination (Join-Path $PackageRoot "mcpilot-plugin.md") -Force
+}
+$NativeExe = Join-Path $Workspace "bin\mcpilot-native.exe"
+if (Test-Path -LiteralPath $NativeExe -PathType Leaf) {
+    $BinTarget = Join-Path $PackageRoot "bin"
+    if (-not (Test-Path -LiteralPath $BinTarget)) { New-Item -ItemType Directory -Path $BinTarget -Force | Out-Null }
+    Copy-Item -LiteralPath $NativeExe -Destination (Join-Path $BinTarget "mcpilot-native.exe") -Force
 }
 
 $DashboardSource = Join-Path $Workspace "dashboard"
@@ -48,8 +67,8 @@ try {
     foreach ($File in Get-ChildItem -LiteralPath $PackageRoot -Recurse -File) {
         $RelativePath = $File.FullName.Substring($PackageRoot.Length + 1).Replace('\', '/')
         $Name = $File.Name.ToLowerInvariant()
-        if ($Name -in @(".mcpilot-token", ".mcpilot-config.json", ".mcpilot-peer.json", "peer.json", "credentials.json", "config.yml", "mcpilot_claude_config.json") -or
-            $Name.StartsWith(".mcpilot-oauth-clients.json") -or
+        if ($Name -in @(".mcpilot-token", ".mcpilot-admin-hash", ".mcpilot-config.json", ".mcpilot-policy.json", ".mcpilot-peer.json", "peer.json", "credentials.json", "config.yml", "mcpilot_claude_config.json") -or
+            $Name.StartsWith(".mcpilot-oauth-clients.json") -or $Name.StartsWith(".mcpilot-admin-hash.") -or
             $RelativePath.StartsWith("logs/") -or $Name.EndsWith(".part") -or $Name.EndsWith(".log")) {
             continue
         }

@@ -6,7 +6,7 @@ The MCPilot key has already been migrated to `.mcpilot-token` without changing i
 
 1. Confirm Node.js is installed (`node --version`).
 2. Double-click `..\StartMCPilot.vbs`; it starts MCPilot without elevation and leaves the browser closed. Open the dashboard manually when needed.
-3. Open `http://127.0.0.1:7878/app`. To use another device on your private LAN, open `http://<MCPilot-PC-LAN-IP>:7878/app`. Both local paths sign in automatically; the public tunnel asks for the key.
+3. Open `http://127.0.0.1:7878/app`. Loopback browser requests sign in automatically unless `MCPILOT_REQUIRE_KEY_LOCALLY=1` is set; private LAN and public tunnel access always require the MCPilot key (and enabling Admin Mode requires the `.mcpilot-admin-hash` password when configured).
 4. Use **Home**, **Tools**, **PC2**, and **Activity** for everyday tasks. Open the compact Settings menu for browser origins, upload size, request logging, and log rotation.
 5. Use **PC2** to configure the other machine once, call its tools, and send or receive files. The peer key is held by MCPilot in a protected per-user file; it is never returned to the browser.
 

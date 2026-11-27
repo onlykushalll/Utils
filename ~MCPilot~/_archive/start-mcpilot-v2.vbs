@@ -5,7 +5,7 @@
 Set WshShell = CreateObject("WScript.Shell")
 PORT = 7878
 MCPILOT_PATH = "C:\Users\Default.L-HCG-9FVVGS3\OneDrive\Documents\Utils~\MCPilot\mcpilot-v2.cjs"
-TOKEN = "mcpilot-secret-2024"
+TOKEN = "[REDACTED_MCPILOT_KEY]"
 
 WshShell.Popup "Starting MCPilot v2 on port " & PORT & vbCrLf & vbCrLf & _
     "Permanent URL: https://vigorous-tricking-thirty.ngrok-free.dev" & vbCrLf & _

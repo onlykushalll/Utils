@@ -3,6 +3,8 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const os = require("os");
+const { execFile } = require("child_process");
 
 function createOAuth(authToken, options = {}) {
   const clientsFile = options.clientsFile || path.join(__dirname, ".mcpilot-oauth-clients.json");
@@ -38,6 +40,12 @@ function createOAuth(authToken, options = {}) {
     try { fs.renameSync(temp, clientsFile); }
     catch { fs.copyFileSync(temp, clientsFile); fs.unlinkSync(temp); }
     try { fs.chmodSync(clientsFile, 0o600); } catch {}
+    if (process.platform === "win32") {
+      try {
+        const account = `${process.env.USERDOMAIN || os.hostname()}\\${process.env.USERNAME || os.userInfo().username}`;
+        execFile("icacls.exe", [clientsFile, "/inheritance:r", "/grant:r", `${account}:(F)`, "SYSTEM:(F)"], { windowsHide: true, timeout: 5000 }, () => {});
+      } catch {}
+    }
   }
 
   function issue(type, claims, seconds) {
@@ -209,6 +217,10 @@ function createOAuth(authToken, options = {}) {
     }
 
     if (pathname === "/register" && req.method === "POST") {
+      if (isIpLocked(clientIp)) {
+        sendOAuthError(sendJson, res, 429, "temporarily_unavailable", "Too many failed attempts. Try again later.");
+        return true;
+      }
       if (!allowRegistration(clientIp)) {
         sendOAuthError(sendJson, res, 429, "temporarily_unavailable", "Registration limit reached. Try again later or remove unused clients.");
         return true;
@@ -264,6 +276,10 @@ function createOAuth(authToken, options = {}) {
     }
 
     if (pathname === "/authorize" && req.method === "GET") {
+      if (isIpLocked(clientIp)) {
+        sendOAuthError(sendJson, res, 429, "access_denied", "Too many failed attempts. Try again later.");
+        return true;
+      }
       const clientId = parsedUrl.searchParams.get("client_id") || "";
       const client = clients.get(clientId);
       const redirectUri = parsedUrl.searchParams.get("redirect_uri") || "";
@@ -417,6 +433,10 @@ function createOAuth(authToken, options = {}) {
     }
 
     if (pathname === "/token" && req.method === "POST") {
+      if (isIpLocked(clientIp)) {
+        sendOAuthError(sendJson, res, 429, "access_denied", "Too many failed attempts. Try again later.");
+        return true;
+      }
       if (codes.size > 1000) {
         const now = Date.now();
         for (const [key, entry] of codes) if (entry.expiresAt <= now) codes.delete(key);
@@ -448,6 +468,7 @@ function createOAuth(authToken, options = {}) {
         if (!record || record.expiresAt <= Date.now() || record.clientId !== client.client_id ||
             record.redirectUri !== form.redirect_uri || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) ||
             !safeEqual(calculated, record.challenge)) {
+          registerAuthFailure(clientIp);
           sendOAuthError(sendJson, res, 400, "invalid_grant", "The code, redirect URI, or PKCE verifier is invalid or expired.");
           return true;
         }
@@ -457,6 +478,7 @@ function createOAuth(authToken, options = {}) {
       } else if (form.grant_type === "refresh_token") {
         const refresh = read(String(form.refresh_token || ""), "refresh");
         if (!refresh || refresh.client_id !== client.client_id) {
+          registerAuthFailure(clientIp);
           sendOAuthError(sendJson, res, 400, "invalid_grant", "The refresh token is invalid or expired.");
           return true;
         }

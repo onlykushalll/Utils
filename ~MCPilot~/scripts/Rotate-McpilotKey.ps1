@@ -1,5 +1,5 @@
 # Rotate-McpilotKey.ps1 - new random MCPilot key, locked ACL, stack restart. Prints no secret; the new key goes to the clipboard.
-param([string]$Dir = 'C:\Users\Default.L-HCG-9FVVGS3\OneDrive\Documents\Utils~\MCPilot')
+param([string]$Dir = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 $tokenFile = Join-Path $Dir '.mcpilot-token'
 if (-not (Test-Path $tokenFile)) { throw "No $tokenFile - wrong -Dir?" }

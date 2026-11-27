@@ -106,7 +106,14 @@ function killPidTree(pid) {
   } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 
-const WATCHDOG_BUILD = "4.3.0";
+const WATCHDOG_BUILD = "4.4.0";
+const wdAuthFail = { count: 0, lockUntil: 0 };
+function isLoopbackHostHeader(hostHeader) {
+  try {
+    const h = new URL("http://" + String(hostHeader || "")).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  } catch { return false; }
+}
 let serverChild = null;
 let tunnelChild = null;
 let adoptedServerPid = null;
@@ -658,6 +665,7 @@ async function restartServer() {
 const api = http.createServer((req, res) => {
   const address = req.socket.remoteAddress;
   if (!isLoopback(address) || req.headers.origin) return send(res, 403, { error: "Loopback requests without a browser origin are required." });
+  if (!isLoopbackHostHeader(req.headers.host)) return send(res, 421, { error: "Misdirected host header." });
   const pathname = new URL(req.url, "http://127.0.0.1").pathname;
   if ((pathname === "/" || pathname === "/status") && req.method === "GET") {
     const memory = process.memoryUsage();
@@ -682,7 +690,12 @@ const api = http.createServer((req, res) => {
     });
   }
   if (pathname === "/restart" && req.method === "POST") {
-    if (!equalSecret(bearerToken(req), token)) return send(res, 401, { error: "Unauthorized." });
+    if (wdAuthFail.lockUntil > Date.now()) return send(res, 429, { error: "Watchdog control locked due to repeated invalid tokens." });
+    if (!equalSecret(bearerToken(req), token)) {
+      if (++wdAuthFail.count >= 5) { wdAuthFail.lockUntil = Date.now() + 15 * 60 * 1000; wdAuthFail.count = 0; }
+      return send(res, 401, { error: "Unauthorized." });
+    }
+    wdAuthFail.count = 0;
     log("Authorized MCPilot child restart requested.");
     send(res, 202, { ok: true, message: "Restart cycle started." });
     // Let both HTTP hops (MCPilot → watchdog → browser) finish before closing MCPilot.
@@ -690,7 +703,12 @@ const api = http.createServer((req, res) => {
     return;
   }
   if (pathname === "/stop" && req.method === "POST") {
-    if (!equalSecret(bearerToken(req), token)) return send(res, 401, { error: "Unauthorized." });
+    if (wdAuthFail.lockUntil > Date.now()) return send(res, 429, { error: "Watchdog control locked due to repeated invalid tokens." });
+    if (!equalSecret(bearerToken(req), token)) {
+      if (++wdAuthFail.count >= 5) { wdAuthFail.lockUntil = Date.now() + 15 * 60 * 1000; wdAuthFail.count = 0; }
+      return send(res, 401, { error: "Unauthorized." });
+    }
+    wdAuthFail.count = 0;
     log("Authorized shutdown requested; stopping only supervised MCPilot and tunnel children.");
     restarting = true;
     shuttingDown = true;

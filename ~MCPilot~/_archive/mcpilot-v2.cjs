@@ -12,7 +12,7 @@ const http = require("http");
 const crypto = require("crypto");
 
 // ─── Auth (bearer token) ────────────────────────
-const AUTH_TOKEN = process.env.MCPILOT_TOKEN || "mcpilot-secret-2024";
+const AUTH_TOKEN = process.env.MCPILOT_TOKEN || "[REDACTED_MCPILOT_KEY]";
 function checkAuth(req) {
   const auth = req.headers["authorization"];
   if (!auth || auth !== `Bearer ${AUTH_TOKEN}`) return false;

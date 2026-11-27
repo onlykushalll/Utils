@@ -103,9 +103,12 @@
     if (state.statusTimer) window.clearInterval(state.statusTimer);
     if (state.logTimer) window.clearInterval(state.logTimer);
     if (state.clockTimer) window.clearInterval(state.clockTimer);
+    if (state.uptimeTimer) window.clearInterval(state.uptimeTimer);
     state.statusTimer = null;
     state.logTimer = null;
     state.clockTimer = null;
+    state.uptimeTimer = null;
+    state.uptimeAnchor = null;
   }
 
   async function login(event) {
@@ -159,9 +162,18 @@
     const days = Math.floor(seconds / 86400);
     const hours = Math.floor((seconds % 86400) / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
-    if (days) return days + "d " + hours + "h";
-    if (hours) return hours + "h " + minutes + "m";
-    return minutes + "m " + Math.floor(seconds % 60) + "s";
+    const secs = Math.floor(seconds % 60);
+    if (days) return days + "d " + hours + "h " + minutes + "m";
+    if (hours) return hours + "h " + minutes + "m " + secs + "s";
+    return minutes + "m " + secs + "s";
+  }
+
+  function tickLiveUptime() {
+    if (!state.uptimeAnchor) return;
+    const elapsed = Math.floor((Date.now() - state.uptimeAnchor.atMs) / 1000);
+    const txt = uptime(state.uptimeAnchor.baseSec + Math.max(0, elapsed));
+    byId("sideUptime").textContent = txt;
+    byId("metricUptime").textContent = txt;
   }
 
   function setDot(id, kind) {
@@ -207,9 +219,15 @@
     byId("lastCheck").textContent = checkTime;
     byId("footerTimestamp").textContent = checkTime;
     byId("sideVersion").textContent = "v" + (data.version || "—");
-    byId("sideUptime").textContent = uptime(data.uptimeSeconds);
     byId("metricTools").textContent = data.tools == null ? "—" : String(data.tools);
-    byId("metricUptime").textContent = uptime(data.uptimeSeconds);
+    if (serverOk && data.uptimeSeconds != null) {
+      state.uptimeAnchor = { baseSec: Number(data.uptimeSeconds) || 0, atMs: Date.now() };
+      tickLiveUptime();
+    } else {
+      state.uptimeAnchor = null;
+      byId("sideUptime").textContent = "—";
+      byId("metricUptime").textContent = "—";
+    }
     byId("metricMemory").textContent = data.memoryMb == null ? "—" : Number(data.memoryMb).toFixed(1) + " MB";
     byId("navToolCount").textContent = data.tools == null ? "—" : String(data.tools);
     byId("toolCountLarge").textContent = data.tools == null ? "—" : String(data.tools);
@@ -233,10 +251,11 @@
     byId("detailCloudflared").textContent = tunnelState;
     byId("detailLastCheck").textContent = checkTime;
     byId("detailSupervisorNote").textContent = watchdog.lastError || (tunnel.external ? "Existing process left untouched" : "No supervisor errors");
-    byId("adminStatus").textContent = data.adminModeEnabled ? "Enabled · elevated" : "Disabled · standard";
+    byId("adminStatus").textContent = (data.adminModeEnabled ? "Enabled · elevated" : "Disabled · standard") + (data.processElevated ? " (Admin OS token)" : "");
     byId("adminBadge").textContent = data.adminModeEnabled ? "ELEVATED" : "STANDARD";
     byId("adminBadge").classList.toggle("enabled", !!data.adminModeEnabled);
     byId("adminToggleButton").textContent = data.adminModeEnabled ? "Disable admin mode" : "Enable admin mode";
+    if (byId("sideBuild")) byId("sideBuild").textContent = data.build || data.version || "4.4";
     byId("sideNodeAddress").textContent = window.location.host || "Local node";
     ["sideStatusDot", "topStatusDot", "mapServerDot"].forEach((id) => setDot(id, serverOk ? "good" : "bad"));
     setDot("mapWatchdogDot", watchdog.reachable ? "good" : "bad");
@@ -574,7 +593,7 @@
     const search = byId("toolSearch").value.trim().toLowerCase();
     const category = byId("toolCategory").value;
     const filtered = state.tools.filter((tool) => {
-      const text = (tool.name + " " + tool.description + " " + categoryName(tool)).toLowerCase();
+      const text = (tool.name + " " + (tool.mcpName || "") + " " + tool.description + " " + categoryName(tool)).toLowerCase();
       return (!search || text.includes(search)) && (category === "all" || categoryName(tool) === category);
     });
     const list = byId("toolList");
@@ -767,6 +786,7 @@
       const accept = byId("confirmAccept");
       accept.textContent = acceptLabel || "Continue";
       accept.className = danger ? "danger-button" : "primary-button";
+      dialog.returnValue = "cancel";
       const finish = () => resolve(dialog.returnValue === "confirm");
       dialog.addEventListener("close", finish, { once: true });
       dialog.showModal();
@@ -910,20 +930,69 @@
     }, 8000);
   }
 
+  function askAdminPassword() {
+    return new Promise((resolve) => {
+      const dialog = byId("adminPassDialog");
+      const form = byId("adminPassForm");
+      const input = byId("adminPassInput");
+      const reveal = byId("revealAdminPass");
+      const cancelBtn = byId("adminPassCancel");
+      if (!dialog || !form || !input) return resolve(null);
+      input.value = "";
+      input.classList.remove("revealed");
+      if (reveal) reveal.textContent = "Show";
+      let settled = false;
+      const cleanup = (val) => {
+        if (settled) return;
+        settled = true;
+        input.value = "";
+        input.classList.remove("revealed");
+        if (reveal) reveal.textContent = "Show";
+        form.removeEventListener("submit", onSubmit);
+        cancelBtn.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onCancel);
+        if (dialog.open) dialog.close();
+        resolve(val);
+      };
+      const onSubmit = (e) => {
+        e.preventDefault();
+        const val = input.value;
+        cleanup(val);
+      };
+      const onCancel = () => cleanup(null);
+      form.addEventListener("submit", onSubmit);
+      cancelBtn.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onCancel);
+      dialog.showModal();
+      input.focus();
+    });
+  }
+
   async function adminToggle() {
+    const button = byId("adminToggleButton");
+    if (!state.status) await loadStatus();
     const current = state.status && state.status.adminModeEnabled;
     const enable = !current;
-    const message = enable
-      ? "Admin mode raises the impact of system tools for this MCPilot process. Continue only if you need it for a specific operation."
-      : "Disable elevated mode for this MCPilot process?";
-    const ok = await askConfirmation(enable ? "Enable admin mode?" : "Disable admin mode?", message, enable ? "Enable" : "Disable", enable);
-    if (!ok) return;
+    let password;
+    if (enable && state.status && state.status.adminPasswordRequired) {
+      password = await askAdminPassword();
+      if (password === null) return;
+    } else {
+      const message = enable
+        ? "Admin mode raises the impact of system tools for this MCPilot process. Continue only if you need it for a specific operation."
+        : "Disable elevated mode for this MCPilot process?";
+      const ok = await askConfirmation(enable ? "Enable admin mode?" : "Disable admin mode?", message, enable ? "Enable" : "Disable", enable);
+      if (!ok) return;
+    }
+    if (button) button.disabled = true;
     try {
-      const result = await api("/api/call", { method: "POST", body: { tool: "toggle_admin_mode", args: { enable } } });
+      const args = password !== undefined ? { enable, password } : { enable };
+      const result = await api("/api/call", { method: "POST", body: { tool: "toggle_admin_mode", args } });
       if (result.ok === false || result.isError) throw new Error(result.error || result.content || "The operation failed.");
       toast(enable ? "Admin mode enabled." : "Admin mode disabled.");
       await loadStatus();
     } catch (error) { toast(error.message, "error"); }
+    finally { if (button) button.disabled = false; }
   }
 
   async function restartServer() {
@@ -933,6 +1002,7 @@
       await api("/api/admin/restart", { method: "POST", body: {} });
       toast("Restart request sent to the local watchdog.");
       window.setTimeout(loadStatus, 2500);
+      window.setTimeout(loadStatus, 5500);
     } catch (error) { toast(error.message, "error"); }
   }
 
@@ -967,6 +1037,7 @@
       return [
         "Use the connected MCPilot server when a task benefits from local files, system information, or its registered tools.",
         "Before changing or deleting data, inspect the relevant paths and explain the intended change. Ask before destructive or elevated operations.",
+        "If Admin Mode is needed (toggle_admin_mode with enable:true), always ask the user for the admin password first and pass it in arguments.password — never guess it.",
         "Use the tool's declared input schema, report the actual result, and do not claim an action succeeded unless MCPilot returned success.",
         "Never request, print, or expose MCPilot or PC2 server keys. For remote work, use the MCP client's normal OAuth sign-in.",
         "Use PC2 tools or file transfer only when PC2 reports online; verify the destination and checksum result."
@@ -981,22 +1052,27 @@
     return JSON.stringify({ server: "MCPilot", endpoint, transport: "MCP Streamable HTTP", tools }, null, 2);
   }
 
+  async function copyTextValue(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const temporary = document.createElement("textarea");
+    temporary.value = text;
+    temporary.setAttribute("readonly", "");
+    temporary.style.position = "fixed";
+    temporary.style.opacity = "0";
+    document.body.appendChild(temporary);
+    temporary.select();
+    const copied = document.execCommand("copy");
+    temporary.remove();
+    if (!copied) throw new Error("Clipboard is unavailable in this browser.");
+  }
+
   async function copyInfo(kind) {
     const text = infoText(kind);
     try {
-      if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
-      else {
-        const temporary = document.createElement("textarea");
-        temporary.value = text;
-        temporary.setAttribute("readonly", "");
-        temporary.style.position = "fixed";
-        temporary.style.opacity = "0";
-        document.body.appendChild(temporary);
-        temporary.select();
-        const copied = document.execCommand("copy");
-        temporary.remove();
-        if (!copied) throw new Error("Clipboard is unavailable in this browser.");
-      }
+      await copyTextValue(text);
       const size = kind === "catalog" ? "Live tool catalog copied." : "AI reference copied.";
       byId("infoPreview").textContent = text.length > 1100 ? text.slice(0, 1100) + "\n… preview shortened; clipboard has the full text." : text;
       toast(size);
@@ -1262,6 +1338,7 @@
     stopTimers();
     updateClock();
     state.clockTimer = window.setInterval(updateClock, 30000);
+    state.uptimeTimer = window.setInterval(tickLiveUptime, 1000);
     await Promise.allSettled([loadStatus(), loadTools(), loadLogs()]);
     state.statusTimer = window.setInterval(() => {
       if (state.authenticated) loadStatus();
@@ -1278,6 +1355,14 @@
       input.classList.toggle("revealed", show);
       byId("revealToken").textContent = show ? "Hide" : "Show";
     });
+    if (byId("revealAdminPass")) {
+      byId("revealAdminPass").addEventListener("click", () => {
+        const input = byId("adminPassInput");
+        const show = !input.classList.contains("revealed");
+        input.classList.toggle("revealed", show);
+        byId("revealAdminPass").textContent = show ? "Hide" : "Show";
+      });
+    }
     byId("logoutButton").addEventListener("click", logout);
     byId("refreshButton").addEventListener("click", () => { loadStatus(); if (state.page === "activity") loadLogs(); });
     byId("restartButton").addEventListener("click", restartServer);
@@ -1383,7 +1468,7 @@
       byId("toggleJsonButton").textContent = state.jsonMode ? "Use form" : "Advanced JSON";
     });
     byId("copyResult").addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(state.lastResultText); toast("Result copied."); }
+      try { await copyTextValue(state.lastResultText); toast("Result copied."); }
       catch { toast("Clipboard access is unavailable in this browser.", "error"); }
     });
     byId("toolSearch").addEventListener("input", renderToolList);

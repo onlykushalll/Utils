@@ -112,7 +112,9 @@ process.on("unhandledRejection", (reason) => __onProcessError("UNHANDLED_REJECTI
 
 // ─── Configuration & Auth ──────────────────────────
 const VERSION = "4.0.0";
+let ACTIVE_HTTP_PORT = Number(process.env.MCPILOT_PORT) || 7878;
 const TOKEN_FILE = path.join(__dirname, ".mcpilot-token");
+const ADMIN_HASH_FILE = process.env.MCPILOT_ADMIN_HASH_FILE || path.join(__dirname, ".mcpilot-admin-hash");
 const APP_CONFIG_FILE = path.join(__dirname, ".mcpilot-config.json");
 const PEER_PROFILE_FILE = process.env.MCPILOT_PEER_FILE || path.join(os.homedir(), ".mcpilot", "peer.json");
 const PEER_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 24, maxFreeSockets: 8, timeout: 60000 });
@@ -196,8 +198,82 @@ const oauth = createOAuth(AUTH_TOKEN, {
   safeEqual
 });
 
+function loadConfiguredPublicHosts() {
+  const hosts = new Set();
+  const envHosts = (process.env.MCPILOT_PUBLIC_HOSTS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  for (const h of envHosts) hosts.add(h);
+  for (const origin of ALLOWED_ORIGINS) {
+    try { hosts.add(new URL(origin).hostname.toLowerCase()); } catch {}
+  }
+  const cfCandidates = [
+    path.join(__dirname, "config.yml"),
+    path.join(os.homedir(), ".cloudflared", "config.yml")
+  ];
+  for (const cf of cfCandidates) {
+    try {
+      if (!fs.existsSync(cf)) continue;
+      const lines = fs.readFileSync(cf, "utf8").split(/\r?\n/);
+      for (const l of lines) {
+        const m = l.match(/^\s*-?\s*hostname:\s*([^\s#]+)/i);
+        if (m && m[1]) hosts.add(m[1].trim().toLowerCase());
+      }
+    } catch {}
+  }
+  return hosts;
+}
+let PUBLIC_ALLOWED_HOSTS = loadConfiguredPublicHosts();
+
+function loadAdminPasswordConfig() {
+  if (process.env.MCPILOT_ADMIN_PASSWORD_HASH) {
+    try {
+      const parsed = JSON.parse(process.env.MCPILOT_ADMIN_PASSWORD_HASH);
+      if (parsed && parsed.salt && parsed.hash) return parsed;
+    } catch {}
+  }
+  if (process.env.MCPILOT_ADMIN_PASSWORD) {
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = crypto.scryptSync(String(process.env.MCPILOT_ADMIN_PASSWORD), Buffer.from(salt, "hex"), 64).toString("hex");
+    return { algorithm: "scrypt", salt, hash };
+  }
+  try {
+    if (fs.existsSync(ADMIN_HASH_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_HASH_FILE, "utf8"));
+      if (parsed && typeof parsed.salt === "string" && typeof parsed.hash === "string") return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function hasAdminPasswordConfigured() {
+  return !!loadAdminPasswordConfig();
+}
+
+function verifyAdminPassword(candidate) {
+  const cfg = loadAdminPasswordConfig();
+  if (!cfg) return true;
+  if (typeof candidate !== "string" || !candidate || candidate.length > 512) return false;
+  try {
+    const expected = Buffer.from(cfg.hash, "hex");
+    const actual = crypto.scryptSync(candidate, Buffer.from(cfg.salt, "hex"), expected.length);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+function redactSecrets(text) {
+  let out = String(text || "");
+  if (AUTH_TOKEN) out = out.split(AUTH_TOKEN).join("[REDACTED]");
+  out = out.replace(/mcpo\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "mcpo.[REDACTED]");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
+  out = out.replace(/([?&](?:token|key|password|admin_password|secret|client_secret)=)[^&\s"'`]+/gi, "$1[REDACTED]");
+  return out;
+}
+
 // ─── Security & IP Lockout Tracker ─────────────────
-const failedAttempts = new Map(); // ip -> { count: number, lockUntil: number }
+const failedAttempts = new Map(); // ip -> { count: number, lockUntil: number, strikes: number }
+const authThrottle = new Map(); // `${ip}:${bucket}` -> number[]
+const adminPassLockout = { globalCount: 0, globalLockUntil: 0, globalStrikes: 0, byIp: new Map() };
 
 function isLoopback(ip) {
   const value = String(ip || "").toLowerCase().replace(/^::ffff:/, "");
@@ -233,19 +309,32 @@ function isPrivateNetworkHost(hostHeader) {
   return isPrivateNetworkIp(getHostName(hostHeader));
 }
 
+function isAllowedHostHeader(req) {
+  const raw = String(req.headers.host || "").trim();
+  if (!raw || /[\r\n\/\\@]/.test(raw)) return false;
+  const hostname = getHostName(raw);
+  if (!hostname) return false;
+  if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") return true;
+  if (PUBLIC_ALLOWED_HOSTS.has(hostname)) return true;
+  if ((process.env.MCPILOT_BIND || "127.0.0.1") !== "127.0.0.1" && isPrivateNetworkIp(hostname)) return true;
+  return false;
+}
+
 function canAutoSignInLocalDashboard(req) {
+  if (process.env.MCPILOT_REQUIRE_KEY_LOCALLY === "1") return false;
+  if (req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.headers["cf-ray"]) return false;
+  const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin") return false;
   const remoteAddress = req.socket?.remoteAddress || "";
   const localMachineRequest = isLoopback(remoteAddress) && isLoopbackHost(req.headers.host);
-  const lanRequest = false; // 4.1: LAN auto sign-in removed - any device on the network could mint an admin session without the key
-  if (!localMachineRequest && !lanRequest) return false;
+  if (!localMachineRequest) return false;
   if (String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() !== "application/json") return false;
   const origin = String(req.headers.origin || "");
   if (!origin) return false;
   try {
     const parsedOrigin = new URL(origin);
     const localOrigin = new URL(requestOrigin(req));
-    const originIsLocal = localMachineRequest ? isLoopbackHost(parsedOrigin.host) : isPrivateNetworkHost(parsedOrigin.host);
-    return originIsLocal && parsedOrigin.origin === localOrigin.origin;
+    return isLoopbackHost(parsedOrigin.host) && parsedOrigin.origin === localOrigin.origin;
   } catch { return false; }
 }
 
@@ -268,11 +357,9 @@ function getClientIp(req) {
 }
 
 function isIpLocked(ip) {
-  if (isLoopback(ip)) return false;
-  const record = failedAttempts.get(ip);
-  if (record && record.lockUntil && Date.now() < record.lockUntil) {
-    return true;
-  }
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  const record = failedAttempts.get(key);
+  if (record && record.lockUntil && Date.now() < record.lockUntil) return true;
   return false;
 }
 
@@ -285,28 +372,98 @@ function logLockoutOnce(ip) {
 }
 
 function registerAuthFailure(ip) {
-  if (isLoopback(ip)) return 0;
-  let record = failedAttempts.get(ip) || { count: 0, lockUntil: 0 };
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  let record = failedAttempts.get(key) || { count: 0, lockUntil: 0, strikes: 0 };
   record.count += 1;
   if (record.count >= 5) {
-    record.lockUntil = Date.now() + 15 * 60 * 1000; // 15-minute lockout
+    record.strikes += 1;
+    const lockMinutes = Math.min(60, 15 * record.strikes);
+    record.lockUntil = Date.now() + lockMinutes * 60 * 1000;
+    record.count = 0;
+    logMessage("AUTH_LOCKOUT", `IP ${key} locked for ${lockMinutes}m after repeated auth failures`);
   }
-  failedAttempts.set(ip, record);
+  failedAttempts.set(key, record);
   return record.count;
 }
 
 function registerAuthSuccess(ip) {
-  if (isLoopback(ip)) return;
-  failedAttempts.delete(ip);
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  failedAttempts.delete(key);
 }
 
-// Periodic cleanup of expired lockout entries (every 5 minutes)
-setInterval(() => {
+function checkAuthThrottle(ip, bucket, limit, windowMs = 60000) {
+  const now = Date.now();
+  const k = `${String(ip || "127.0.0.1").replace(/^::ffff:/, "")}:${bucket}`;
+  let list = authThrottle.get(k) || [];
+  list = list.filter(ts => now - ts < windowMs);
+  if (list.length >= limit) {
+    authThrottle.set(k, list);
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - list[0])) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+  list.push(now);
+  authThrottle.set(k, list);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function checkAdminPassLockout(ip) {
+  const now = Date.now();
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  if (adminPassLockout.globalLockUntil > now) {
+    return { locked: true, retryAfterSec: Math.ceil((adminPassLockout.globalLockUntil - now) / 1000) };
+  }
+  const rec = adminPassLockout.byIp.get(key);
+  if (rec && rec.lockUntil > now) {
+    return { locked: true, retryAfterSec: Math.ceil((rec.lockUntil - now) / 1000) };
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
+
+function registerAdminPassFailure(ip) {
+  const now = Date.now();
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  adminPassLockout.globalCount += 1;
+  if (adminPassLockout.globalCount >= 5) {
+    adminPassLockout.globalStrikes += 1;
+    const mins = Math.min(60, 15 * adminPassLockout.globalStrikes);
+    adminPassLockout.globalLockUntil = now + mins * 60 * 1000;
+    adminPassLockout.globalCount = 0;
+    logMessage("ADMIN_PASS_GLOBAL_LOCK", `Admin password locked globally for ${mins}m after repeated invalid attempts`);
+  }
+  const rec = adminPassLockout.byIp.get(key) || { count: 0, lockUntil: 0, strikes: 0 };
+  rec.count += 1;
+  if (rec.count >= 5) {
+    rec.strikes += 1;
+    const mins = Math.min(60, 15 * rec.strikes);
+    rec.lockUntil = now + mins * 60 * 1000;
+    rec.count = 0;
+  }
+  adminPassLockout.byIp.set(key, rec);
+}
+
+function registerAdminPassSuccess(ip) {
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  adminPassLockout.globalCount = 0;
+  adminPassLockout.globalLockUntil = 0;
+  adminPassLockout.globalStrikes = 0;
+  adminPassLockout.byIp.delete(key);
+}
+
+const securityCleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [ip, record] of failedAttempts) {
-    if (now > (record.lockUntil || 0) + 60000) failedAttempts.delete(ip);
+    if (now > (record.lockUntil || 0) + 60000 && record.count === 0) failedAttempts.delete(ip);
+  }
+  for (const [k, list] of authThrottle) {
+    const fresh = list.filter(ts => now - ts < 120000);
+    if (fresh.length) authThrottle.set(k, fresh);
+    else authThrottle.delete(k);
+  }
+  for (const [sid, exp] of browserSessions) {
+    if (exp <= now) browserSessions.delete(sid);
   }
 }, 5 * 60 * 1000);
+securityCleanupTimer.unref();
 
 function getCookie(req, name) {
   const header = req.headers.cookie || "";
@@ -432,6 +589,16 @@ const TOOL_ALIASES = Object.assign(Object.create(null), {
   utils_batch_execute: "batch_execute",
   discover_tools: "search_tools",
   utils_search_tools: "search_tools",
+  tunnel_status: "tunnel_diagnostics",
+  admin_tunnel_diagnostics: "tunnel_diagnostics",
+  get_active_window: "active_window",
+  desktop_active_window: "active_window",
+  listening_ports: "port_owners",
+  netstat_ports: "port_owners",
+  system_port_owners: "port_owners",
+  ai_context: "environment_snapshot",
+  toolchain_info: "environment_snapshot",
+  utils_environment_snapshot: "environment_snapshot",
   scrape_crawl4ai: "scrape",
   scrape_firecrawl: "scrape",
   scrape_playwright: "scrape",
@@ -504,6 +671,15 @@ let isProcAdminCached = null;
 async function checkIsAdminProcess() {
   if (process.platform !== "win32") return typeof process.geteuid === "function" && process.geteuid() === 0;
   if (isProcAdminCached !== null) return isProcAdminCached;
+  if (rt.hasNativeHelper()) {
+    try {
+      const info = await rt.runNative("elevation_status", {}, 3000);
+      if (info && typeof info.elevated === "boolean") {
+        isProcAdminCached = info.elevated;
+        return isProcAdminCached;
+      }
+    } catch {}
+  }
   try {
     const res = await ps(`([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`, 5000, false, true);
     isProcAdminCached = res.toLowerCase().includes("true");
@@ -1018,12 +1194,33 @@ function findRipgrepExe() {
 const tools = {
   // ── [TOOL #1] HIGH-RISK CONFIDENTIAL ADMIN ELEVATION CONTROL ──
   toggle_admin_mode: async a => {
-    ADMIN_MODE = a.enable !== undefined ? !!a.enable : !ADMIN_MODE;
+    const targetEnable = a && a.enable !== undefined ? !!a.enable : !ADMIN_MODE;
+    const ctx = rt.getContext();
+    const callerIp = ctx.clientIp || "127.0.0.1";
+    const requirePassword = targetEnable && hasAdminPasswordConfigured();
+    if (requirePassword) {
+      const lock = checkAdminPassLockout(callerIp);
+      if (lock.locked) {
+        return err(`Too many invalid admin password attempts. Try again in ${lock.retryAfterSec}s.`);
+      }
+      const supplied = typeof a?.password === "string" ? a.password : (typeof a?.admin_password === "string" ? a.admin_password : "");
+      if (!supplied) {
+        logMessage("ADMIN_PASS_PROMPT", "Blocked toggle_admin_mode without password; instructed AI/caller to ask user", { ip: isLoopback(callerIp) ? "loopback" : callerIp, transport: ctx.transport || "unknown" });
+        return err("ADMIN_PASSWORD_REQUIRED: Enabling Admin Mode requires the admin unlock password. You MUST ask the user to provide the admin password right now, then retry toggle_admin_mode with { enable: true, password: \"<user-provided-password>\" }. Never guess the password.");
+      }
+      if (!verifyAdminPassword(supplied)) {
+        registerAdminPassFailure(callerIp);
+        logMessage("ADMIN_PASS_FAIL", "Rejected toggle_admin_mode attempt due to invalid admin password", { ip: isLoopback(callerIp) ? "loopback" : callerIp });
+        return err("Admin password invalid. Repeated invalid attempts are rate-limited globally and per IP.");
+      }
+      registerAdminPassSuccess(callerIp);
+    }
+    ADMIN_MODE = targetEnable;
     const isProcAdmin = await checkIsAdminProcess();
     if (ADMIN_MODE) {
       return ok(
         `🚨 [ADMIN MODE ENABLED] 🚨\n` +
-        `Server Process Elevation Status: ${isProcAdmin ? "Administrator Process (zero UAC prompts — seamless headless elevation active)" : "Standard User Process (WARNING: elevated calls require interactive UAC approval unless MCPilot_Watchdog is configured with Highest Privileges via Configure-Elevation.ps1)"}`
+        `Server Process Elevation Status: ${isProcAdmin ? "Administrator Process (zero UAC prompts — seamless headless elevation active)" : "Standard User Process (WARNING: elevated calls require interactive UAC approval unless MCPilot_Watchdog is configured with Highest Privileges via scripts\\Configure-Elevation.ps1)"}`
       );
     } else {
       return ok(`🔒 [ADMIN MODE DISABLED] 🔒\nAdministrator toggle disabled.\nServer Process Elevation Status: ${isProcAdmin ? "Administrator Process" : "Standard User Process"}`);
@@ -1034,6 +1231,8 @@ const tools = {
     const isProcAdmin = await checkIsAdminProcess();
     return ok(JSON.stringify({
       adminModeEnabled: ADMIN_MODE,
+      adminPasswordRequired: hasAdminPasswordConfigured(),
+      nativeAccelerated: rt.hasNativeHelper(),
       isProcessAdmin: isProcAdmin,
       elevationMode: isProcAdmin ? "native-elevated-no-uac" : (ADMIN_MODE ? "uac-runas-interactive" : "standard-user"),
       platform: process.platform,
@@ -1349,6 +1548,8 @@ const tools = {
     try {
       const filePath = a.path || a.file_path || a.file;
       if (!filePath) return err("Missing 'path' parameter.");
+      const secWhy = rt.secretReadPolicy("read", filePath);
+      if (secWhy) return err(secWhy);
       if (!fs.existsSync(filePath)) return err(`File not found: ${filePath}`);
       if (fs.statSync(filePath).isDirectory()) return err(`Path is a directory: ${filePath}`);
       const content = fs.readFileSync(filePath, "utf-8");
@@ -1460,7 +1661,7 @@ const tools = {
   },
 
   move_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const why = rt.pathPolicy("move", a.source) || rt.pathPolicy("overwrite", a.destination); if (why) return err(why); fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); if (fs.existsSync(a.destination)) rt.snapshot(a.destination, "move_file overwrite"); fs.renameSync(a.source, a.destination); return ok(`Moved ${a.source} → ${a.destination}`); } catch (e) { return err(e.message); } },
-  copy_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const why = rt.pathPolicy("overwrite", a.destination); if (why) return err(why); fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); const undoId = fs.existsSync(a.destination) ? rt.snapshot(a.destination, "copy_file overwrite") : null; fs.copyFileSync(a.source, a.destination); return ok(`Copied` + (undoId ? ` [undo snapshot ${undoId}]` : "")); } catch (e) { return err(e.message); } },
+  copy_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const secWhy = rt.secretReadPolicy("copy", a.source); if (secWhy) return err(secWhy); const why = rt.pathPolicy("overwrite", a.destination); if (why) return err(why); fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); const undoId = fs.existsSync(a.destination) ? rt.snapshot(a.destination, "copy_file overwrite") : null; fs.copyFileSync(a.source, a.destination); return ok(`Copied` + (undoId ? ` [undo snapshot ${undoId}]` : "")); } catch (e) { return err(e.message); } },
   delete_file: async a => { try { if (!a.path) return err("path is required."); const why = rt.pathPolicy("delete", a.path); if (why) return err(why); let undoId = null; try { if (fs.statSync(a.path).isFile()) undoId = rt.snapshot(a.path, "delete_file"); } catch {} if (a.recursive) fs.rmSync(a.path, { recursive: true }); else fs.unlinkSync(a.path); return ok(`Deleted` + (undoId ? ` [undo snapshot ${undoId}]` : "")); } catch (e) { return err(e.message); } },
   get_file_info: async a => { try { if (!a.path) return err("path is required."); const s = fs.statSync(a.path); return ok(`size: ${s.size}\nisDirectory: ${s.isDirectory()}\nisFile: ${s.isFile()}\ncreated: ${s.birthtime.toISOString()}\nmodified: ${s.mtime.toISOString()}\npermissions: ${(s.mode & 0o777).toString(8)}`); } catch (e) { return err(e.message); } },
   edit_block: async a => { try { const f = a.file_path || a.path; const oldStr = a.old_string !== undefined ? a.old_string : a.oldText; const newStr = a.new_string !== undefined ? a.new_string : a.newText; if (!f || typeof oldStr !== "string" || typeof newStr !== "string") return err("file_path, old_string and new_string are required."); const why = rt.pathPolicy("edit", f); if (why) return err(why); const r = rt.editFile(f, oldStr, newStr, a.expected_replacements); return r.ok ? ok(`Replaced ${r.count} occurrence(s) in ${f}\n${r.diff || ""}`) : err(r.error); } catch (e) { return err(e.message); } },
@@ -1537,6 +1738,8 @@ const tools = {
     try {
       const targetPath = a.path || a.file_path || a.file;
       if (!targetPath) return err("Missing 'path' parameter.");
+      const secWhy = rt.secretReadPolicy("hash", targetPath);
+      if (secWhy) return err(secWhy);
       const resolvedPath = path.resolve(targetPath);
       if (!fs.existsSync(resolvedPath)) return err(`File not found: ${resolvedPath}`);
       const stat = fs.statSync(resolvedPath);
@@ -1568,6 +1771,8 @@ const tools = {
     try {
       const targetPath = a.path || a.file_path || a.file;
       if (!targetPath) return err("Missing 'path' parameter.");
+      const secWhy = rt.secretReadPolicy("read binary", targetPath);
+      if (secWhy) return err(secWhy);
       const resolvedPath = path.resolve(targetPath);
       if (!fs.existsSync(resolvedPath)) return err(`File not found: ${resolvedPath}`);
 
@@ -1622,6 +1827,8 @@ const tools = {
       if (typeof base64Data !== "string") return err("Missing 'base64_data' parameter.");
 
       const resolvedPath = path.resolve(targetPath);
+      const blocked = rt.pathPolicy("overwrite", resolvedPath);
+      if (blocked) return err(blocked);
       fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 
       const buffer = Buffer.from(base64Data, "base64");
@@ -1999,20 +2206,54 @@ const tools = {
       const r = await ps(`Get-Process ${processName} | Select-Object Id,ProcessName,@{N='CPU_s';E={[math]::Round($_.CPU,1)}},@{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}},MainWindowTitle | Sort-Object RAM_MB -Descending | Out-String`);
       return ok(r);
     }
+    if (rt.hasNativeHelper()) {
+      try { return ok(await rt.runNative("process_list", { name: a.name ? String(a.name) : "" })); } catch {}
+    }
     const r = await execAsync(process.platform === "win32" ? "tasklist /fo csv /nh" : "ps aux");
     return ok(r.stdout);
   },
   kill_process: async a => { const pid = Number(a.pid); if (!Number.isSafeInteger(pid) || pid < 1) return err("pid must be a positive integer."); if (rt.protectedPid(pid)) return err("Refused: that is MCPilot's own process (server or watchdog)."); const r = process.platform === "win32" ? await ps(`$p = Get-Process -Id ${pid} -ErrorAction Stop; if (@('csrss','wininit','winlogon','lsass','smss','services','System','cloudflared') -contains $p.ProcessName) { throw ('Refused: protected process ' + $p.ProcessName) }; Stop-Process -Id ${pid} -Force`, 0, ADMIN_MODE) : (await execFileAsync("kill", ["-9", String(pid)])).stdout; return ok(r); },
 
   // ── SYSTEM ──
-  system_info: async () => ok(JSON.stringify({ platform: process.platform, arch: process.arch, hostname: os.hostname(), os: os.type() + " " + os.release(), cpus: os.cpus().length, cpuModel: os.cpus()[0]?.model, totalMemory: Math.round(os.totalmem() / 1073741824) + " GB", freeMemory: Math.round(os.freemem() / 1073741824) + " GB", uptime: Math.round(os.uptime() / 3600) + "h", user: os.userInfo().username, homedir: os.homedir(), adminModeEnabled: ADMIN_MODE }, null, 2)),
+  system_info: async () => {
+    if (rt.hasNativeHelper()) {
+      try {
+        const nat = await rt.runNative("system_info");
+        return ok(JSON.stringify({
+          platform: process.platform,
+          arch: nat.arch || process.arch,
+          hostname: nat.hostname || os.hostname(),
+          os: os.type() + " " + os.release(),
+          cpus: nat.cpus || os.cpus().length,
+          cpuModel: os.cpus()[0]?.model,
+          totalMemory: (nat.totalMemoryGB ?? Math.round(os.totalmem() / 1073741824)) + " GB",
+          freeMemory: (nat.freeMemoryGB ?? Math.round(os.freemem() / 1073741824)) + " GB",
+          uptime: (nat.uptimeHours ?? Math.round(os.uptime() / 3600)) + "h",
+          user: nat.user || os.userInfo().username,
+          homedir: os.homedir(),
+          adminModeEnabled: ADMIN_MODE,
+          processElevated: !!nat.elevated,
+          engine: "rust-native"
+        }, null, 2));
+      } catch {}
+    }
+    return ok(JSON.stringify({ platform: process.platform, arch: process.arch, hostname: os.hostname(), os: os.type() + " " + os.release(), cpus: os.cpus().length, cpuModel: os.cpus()[0]?.model, totalMemory: Math.round(os.totalmem() / 1073741824) + " GB", freeMemory: Math.round(os.freemem() / 1073741824) + " GB", uptime: Math.round(os.uptime() / 3600) + "h", user: os.userInfo().username, homedir: os.homedir(), adminModeEnabled: ADMIN_MODE, processElevated: !!isProcAdminCached }, null, 2));
+  },
   network_info: async () => { const n = os.networkInterfaces(); const r = []; for (const [name, addrs] of Object.entries(n)) if (addrs) for (const a of addrs) r.push(`${name}: ${a.address} (${a.family})`); return ok(r.join("\n")); },
   clipboard_control: async a => {
     try {
       const action = a.action || "read";
-      if (action === "read") { const r = await ps("Get-Clipboard -Raw"); return ok(r || "(empty)"); }
+      if (action === "read") {
+        if (rt.hasNativeHelper()) {
+          try { const r = await rt.runNative("clipboard_read"); return ok(r || "(empty)"); } catch {}
+        }
+        const r = await ps("Get-Clipboard -Raw"); return ok(r || "(empty)");
+      }
       if (action === "write") {
         if (typeof a.text !== "string") return err("text parameter is required for write action.");
+        if (rt.hasNativeHelper()) {
+          try { return ok(await rt.runNative("clipboard_write", { text: a.text })); } catch {}
+        }
         await ps(`Set-Clipboard -Value '${escapePsString(a.text)}'`);
         return ok("Clipboard updated");
       }
@@ -2022,7 +2263,7 @@ const tools = {
   open_url: async a => { try { const target = new URL(String(a.url || "")); if (!["http:", "https:"].includes(target.protocol)) return err("Only HTTP or HTTPS URLs can be opened."); const program = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open"; await execFileAsync(program, [target.href], { timeout: 10000 }); return ok(`Opened ${target.href}`); } catch (e) { return err(e.message); } },
   open_file: async a => { try { if (!a.path) return err("path is required."); const target = path.resolve(a.path); const program = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open"; await execFileAsync(program, [target], { timeout: 10000 }); return ok(`Opened ${target}`); } catch (e) { return err(e.message); } },
   notification: async a => { try { const title = String(a.title || "MCPilot"), message = String(a.message || ""); if (process.platform === "win32") await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('${escapePsString(message)}','${escapePsString(title)}') | Out-Null`, 15000); else if (process.platform === "darwin") { const appleQuote = value => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"'); await execFileAsync("osascript", ["-e", `display notification "${appleQuote(message)}" with title "${appleQuote(title)}"`], { timeout: 10000 }); } else await execFileAsync("notify-send", [title, message], { timeout: 10000 }); return ok("Notification displayed."); } catch (e) { return err(e.message); } },
-  screenshot: async a => { try { const output = path.resolve(a.output_path || path.join(os.tmpdir(), `screenshot-${Date.now()}.png`)); const blocked = rt.pathPolicy("overwrite", output); if (blocked) return err(blocked); fs.mkdirSync(path.dirname(output), { recursive: true }); if (process.platform === "win32") { await ps(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); try{$g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);$bmp.Save('${escapePsString(output)}')}finally{$g.Dispose();$bmp.Dispose()}`, 30000); } else if (process.platform === "darwin") await execFileAsync("screencapture", [output], { timeout: 30000 }); else await execFileAsync("scrot", [output], { timeout: 30000 }); return ok(`Screenshot saved to ${output}`); } catch (e) { return err(e.message); } },
+  screenshot: async a => { try { const output = path.resolve(a.output_path || path.join(os.tmpdir(), `screenshot-${Date.now()}.png`)); const blocked = rt.pathPolicy("overwrite", output); if (blocked) return err(blocked); fs.mkdirSync(path.dirname(output), { recursive: true }); if (process.platform === "win32") { if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("screenshot", { path: output }, 20000)); } catch {} } await ps(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); try{$g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);$bmp.Save('${escapePsString(output)}')}finally{$g.Dispose();$bmp.Dispose()}`, 30000); } else if (process.platform === "darwin") await execFileAsync("screencapture", [output], { timeout: 30000 }); else await execFileAsync("scrot", [output], { timeout: 30000 }); return ok(`Screenshot saved to ${output}`); } catch (e) { return err(e.message); } },
 
   // ── GIT ──
   git_control: async a => {
@@ -2057,6 +2298,8 @@ const tools = {
     try {
       if (!a.source || !a.destination) return err("source and destination are required.");
       const source = path.resolve(a.source), destination = path.resolve(a.destination);
+      const secWhy = rt.secretReadPolicy("archive", source);
+      if (secWhy) return err(secWhy);
       const blocked = rt.pathPolicy("overwrite", destination);
       if (blocked) return err(blocked);
       if (!fs.existsSync(source)) return err("source does not exist.");
@@ -2090,6 +2333,16 @@ const tools = {
     try {
       const target = new URL(a.url);
       if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) return err("Only HTTP or HTTPS URLs without embedded credentials are supported.");
+      const hostClean = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      const selfPort = ACTIVE_HTTP_PORT;
+      const wdPort = Number(process.env.MCPILOT_WATCHDOG_PORT) || 27878;
+      const targetPort = Number(target.port || (target.protocol === "https:" ? 443 : 80));
+      if (hostClean === "169.254.169.254" || hostClean === "fd00:ec2::254" || hostClean === "metadata.google.internal") {
+        return err("Refused: cloud metadata endpoints are blocked by SSRF policy.");
+      }
+      if (isLoopback(hostClean) && (targetPort === wdPort || targetPort === 20241 || (targetPort === selfPort && /^\/(?:api\/session|api\/admin|authorize)/.test(target.pathname)))) {
+        return err("Refused: internal supervisor and auth routes cannot be targeted via http_request.");
+      }
       const method = String(a.method || "GET").toUpperCase();
       if (!/^[A-Z]{3,10}$/.test(method)) return err("Invalid HTTP method.");
       const headers = a.headers && typeof a.headers === "object" && !Array.isArray(a.headers) ? a.headers : {};
@@ -2200,17 +2453,36 @@ const tools = {
     try {
       const action = a.action || "launch";
       if (action === "launch") { if (!a.path) return err("path is required."); const target = path.resolve(a.path); const elev = ((a.elevated || ADMIN_MODE) && !(await checkIsAdminProcess())) ? "-Verb RunAs" : ""; const r = await ps(`Start-Process -FilePath '${escapePsString(target)}' ${elev} -PassThru | Select-Object Id,ProcessName | Format-List`, 0, false); return ok(`Launched: ${target}\n${r}`); }
-      if (action === "list") { const r = await ps(`Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Select-Object Id,ProcessName,MainWindowTitle | Format-Table -AutoSize | Out-String`); return ok(r || "No apps with windows found"); }
-      if (["focus", "close"].includes(action)) { if (!a.title) return err("title is required."); const title = escapePsString(a.title); const close = action === "close"; const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type 'using System;using System.Runtime.InteropServices;public class MCPilotWin32{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindowAsync(IntPtr h,int c);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}' }; $title='*${title}*'; $w=Get-Process|Where-Object{$_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -like $title}|Select-Object -First 1; if($w){${close ? "Stop-Process -Id $w.Id -Force; 'Closed'" : "[MCPilotWin32]::ShowWindowAsync($w.MainWindowHandle,9)|Out-Null; [MCPilotWin32]::SetForegroundWindow($w.MainWindowHandle)|Out-Null; 'Focused: ' + $w.MainWindowTitle"}}else{'Window not found'}`); return ok(r); }
+      if (action === "list") {
+        if (rt.hasNativeHelper()) {
+          try { const r = await rt.runNative("app_list"); return ok(r || "No apps with windows found"); } catch {}
+        }
+        const r = await ps(`Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Select-Object Id,ProcessName,MainWindowTitle | Format-Table -AutoSize | Out-String`); return ok(r || "No apps with windows found");
+      }
+      if (["focus", "close"].includes(action)) {
+        if (!a.title) return err("title is required.");
+        if (rt.hasNativeHelper()) {
+          try { return ok(await rt.runNative("app_action", { action, title: String(a.title) })); } catch {}
+        }
+        const title = escapePsString(a.title); const close = action === "close"; const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type 'using System;using System.Runtime.InteropServices;public class MCPilotWin32{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindowAsync(IntPtr h,int c);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}' }; $title='*${title}*'; $w=Get-Process|Where-Object{$_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -like $title}|Select-Object -First 1; if($w){${close ? "Stop-Process -Id $w.Id -Force; 'Closed'" : "[MCPilotWin32]::ShowWindowAsync($w.MainWindowHandle,9)|Out-Null; [MCPilotWin32]::SetForegroundWindow($w.MainWindowHandle)|Out-Null; 'Focused: ' + $w.MainWindowTitle"}}else{'Window not found'}`); return ok(r);
+      }
       return err(`Unknown action: ${action}. Use: launch, list, focus, close`);
     } catch (e) { return err(e.message); }
   },
   window_management: async a => {
     try {
       const action = a.action || "list";
-      if (action === "list") { const r = await ps(`Add-Type -AssemblyName UIAutomationClient; $root=[System.Windows.Automation.AutomationElement]::RootElement; $cond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window); $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$cond); $wins | ForEach-Object { try { "$($_.Current.ProcessId)|$($_.Current.Name)|$($_.Current.ClassName)" } catch {} } | Out-String`); return ok(r || "No windows found"); }
+      if (action === "list") {
+        if (rt.hasNativeHelper()) {
+          try { const r = await rt.runNative("window_list"); return ok(r || "No windows found"); } catch {}
+        }
+        const r = await ps(`Add-Type -AssemblyName UIAutomationClient; $root=[System.Windows.Automation.AutomationElement]::RootElement; $cond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window); $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$cond); $wins | ForEach-Object { try { "$($_.Current.ProcessId)|$($_.Current.Name)|$($_.Current.ClassName)" } catch {} } | Out-String`); return ok(r || "No windows found");
+      }
       if (["focus", "minimize", "maximize", "close"].includes(action)) {
         if (!a.title) return err("title is required.");
+        if (rt.hasNativeHelper()) {
+          try { return ok(await rt.runNative("window_action", { action, title: String(a.title) })); } catch {}
+        }
         const title = escapePsString(a.title);
         const past = action === "focus" ? "focused" : action === "close" ? "closed" : (action + "d");
         const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type @"
@@ -2224,8 +2496,19 @@ using System;using System.Runtime.InteropServices;public class MCPilotWin32{[Dll
   keyboard: async a => {
     try {
       const action = a.action || "type";
-      if (action === "type") { const text = String(a.text || "").slice(0, 10000).replace(/[+^%~(){}[\]]/g, "{$&}"); await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(text)}')`, 15000); return ok("Keyboard text sent."); }
-      if (action === "press") { const keys = String(a.keys || ""); if (!keys || keys.length > 100 || /[\r\n]/.test(keys)) return err("keys must be a short single-line SendKeys sequence."); await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(keys)}')`, 15000); return ok("Keyboard shortcut sent."); }
+      if (action === "type") {
+        if (rt.hasNativeHelper()) {
+          try { return ok(await rt.runNative("keyboard", { action: "type", text: String(a.text || "").slice(0, 10000) })); } catch {}
+        }
+        const text = String(a.text || "").slice(0, 10000).replace(/[+^%~(){}[\]]/g, "{$&}"); await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(text)}')`, 15000); return ok("Keyboard text sent.");
+      }
+      if (action === "press") {
+        const keys = String(a.keys || ""); if (!keys || keys.length > 100 || /[\r\n]/.test(keys)) return err("keys must be a short single-line SendKeys sequence.");
+        if (rt.hasNativeHelper()) {
+          try { return ok(await rt.runNative("keyboard", { action: "press", keys })); } catch {}
+        }
+        await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(keys)}')`, 15000); return ok("Keyboard shortcut sent.");
+      }
       return err(`Unknown action: ${action}. Use: type, press`);
     } catch (e) { return err(e.message); }
   },
@@ -2234,6 +2517,9 @@ using System;using System.Runtime.InteropServices;public class MCPilotWin32{[Dll
       const action = a.action || "click", x = Number(a.x) || 0, y = Number(a.y) || 0, button = a.button || "left";
       if (!Number.isInteger(x) || !Number.isInteger(y) || Math.abs(x) > 32768 || Math.abs(y) > 32768) return err("x and y must be integer screen coordinates within ±32768.");
       if (!["click", "move"].includes(action) || !["left", "right"].includes(button)) return err("Use action click or move, and button left or right.");
+      if (rt.hasNativeHelper()) {
+        try { return ok(await rt.runNative("mouse", { action, x, y, button })); } catch {}
+      }
       const r = await ps(`if (-not ('MCPilotMouse' -as [type])) { Add-Type @"
 using System;using System.Runtime.InteropServices;public class MCPilotMouse{
   [DllImport("user32.dll")]public static extern bool SetCursorPos(int x,int y);
@@ -2260,11 +2546,11 @@ using System;using System.Runtime.InteropServices;public class MCPilotMouse{
   scheduled_task_create: async a => { try { const trigger = String(a.trigger || "logon").toLowerCase(); const triggerExpression = trigger === "startup" ? "New-ScheduledTaskTrigger -AtStartup" : trigger === "daily" ? "New-ScheduledTaskTrigger -Daily -At 9am" : trigger === "logon" ? "New-ScheduledTaskTrigger -AtLogOn" : ""; if (!a.name || !a.command || !triggerExpression) return err("name and command are required; trigger must be logon, startup, or daily."); const r = await ps(`$a=New-ScheduledTaskAction -Execute '${escapePsString(a.command)}'; $t=${triggerExpression}; Register-ScheduledTask -TaskName '${escapePsString(a.name)}' -Action $a -Trigger $t -Force | Select-Object TaskName,State`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
   installed_apps: async () => { try { const r = await ps(`Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName} | Select-Object DisplayName,DisplayVersion,Publisher | Sort-Object DisplayName | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   battery_info: async () => { try { const r = await ps(`Get-CimInstance -ClassName Win32_Battery | Select-Object EstimatedChargeRemaining,BatteryStatus,EstimatedRunTime | Format-List | Out-String`); return ok(r || "No battery found"); } catch (e) { return err(e.message); } },
-  display_info: async () => { try { const r = await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {"$($_.DeviceName): $($_.Bounds.Width)x$($_.Bounds.Height) at ($($_.Bounds.X),$($_.Bounds.Y)) Primary=$($_.Primary)"} | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
+  display_info: async () => { try { if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("display_info")); } catch {} } const r = await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {"$($_.DeviceName): $($_.Bounds.Width)x$($_.Bounds.Height) at ($($_.Bounds.X),$($_.Bounds.Y)) Primary=$($_.Primary)"} | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   network_connections: async () => { try { const r = await ps(`Get-NetTCPConnection -State Established | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,OwningProcess | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   wifi_list: async () => { try { const r = await ps(`netsh wlan show networks mode=Bssid | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   bluetooth_list: async () => { try { const r = await ps(`Get-PnpDevice -Class Bluetooth | Select-Object FriendlyName,Status,InstanceId | Format-Table -AutoSize | Out-String`); return ok(r || "No Bluetooth devices found"); } catch (e) { return err(e.message); } },
-  taskbar_control: async a => { try { const action = a.action || "show"; if (!["show", "hide"].includes(action)) return err("action must be show or hide."); const sw = action === "show" ? 5 : 0; const r = await ps(`if (-not ('MCPilotTaskbar' -as [type])) { Add-Type @"
+  taskbar_control: async a => { try { const action = a.action || "show"; if (!["show", "hide"].includes(action)) return err("action must be show or hide."); if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("taskbar", { action })); } catch {} } const sw = action === "show" ? 5 : 0; const r = await ps(`if (-not ('MCPilotTaskbar' -as [type])) { Add-Type @"
 using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[DllImport("user32.dll",CharSet=CharSet.Auto)]public static extern IntPtr FindWindow(string cls,string wnd);[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);}
 "@ }; $h=[MCPilotTaskbar]::FindWindow("Shell_TrayWnd",$null); if($h -ne [IntPtr]::Zero){[MCPilotTaskbar]::ShowWindow($h,${sw})|Out-Null; "Taskbar ${action}"}else{"Taskbar window handle not found"}`); return ok(r); } catch (e) { return err(e.message); } },
   desktop_icons: async () => { try { const r = await ps(`Get-ChildItem ([Environment]::GetFolderPath("Desktop")) | Select-Object Name,LastWriteTime | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
@@ -2358,9 +2644,9 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
   kill_port: async a => { const port = Number(a.port); if (!Number.isInteger(port) || port < 1 || port > 65535) return err("port must be an integer from 1 to 65535."); if ([7878, 27878, 20241].includes(port)) return err("Refused: that port belongs to MCPilot or its tunnel."); const r = await ps(`$owners=Get-NetTCPConnection -LocalPort ${port} -ErrorAction SilentlyContinue|Select-Object -ExpandProperty OwningProcess -Unique; if($owners){$owners|ForEach-Object{Stop-Process -Id $_ -Force -ErrorAction Stop};'Stopped process(es) on port ${port}'}else{'No process is listening on port ${port}.'}`, 0, ADMIN_MODE); return ok(r); },
   get_mcpilot_logs: async a => {
     try {
-      const lineCount = Math.min(1000, Math.max(1, Number(a.lines) || 100));
+      const lineCount = Math.min(5000, Math.max(1, Number(a.lines) || 100));
       if (!fs.existsSync(LOG_FILE)) return ok("No mcpilot.log file found yet.");
-      const content = fs.readFileSync(LOG_FILE, "utf-8").split(AUTH_TOKEN).join("[REDACTED]");
+      const content = redactSecrets(fs.readFileSync(LOG_FILE, "utf-8"));
       const lines = content.trim().split("\n");
       const recent = lines.slice(-lineCount).join("\n");
       return ok(`=== MCPilot Log (${lines.length} total lines, showing last ${Math.min(lineCount, lines.length)}) ===\n${recent}`);
@@ -2375,7 +2661,7 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
         return err("Parameter 'calls' must be a non-empty array of { tool: string, args: object }");
       }
       const stopOnError = a.stop_on_error !== false;
-      const limit = Number(rt.getPolicy().maxBatchCalls) || 200;
+      const limit = Number(rt.getPolicy().maxBatchCalls) || 500;
       const maxBatchCalls = Math.min(calls.length, limit);
       const runOne = async (item, i) => {
         if (!item || typeof item.tool !== "string" || !item.tool) {
@@ -2407,7 +2693,7 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
       const results = [];
       let anyError = false;
       if (a.parallel === true) {
-        const conc = Math.min(24, Math.max(1, Number(a.concurrency) || 8));
+        const conc = Math.min(32, Math.max(1, Number(a.concurrency) || 12));
         results.length = maxBatchCalls;
         let cursor = 0;
         await Promise.all(Array.from({ length: Math.min(conc, maxBatchCalls) }, async () => {
@@ -2606,7 +2892,83 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
   scrape_playwright: async a => tools.scrape({ ...a, action: "fetch" }),
   scrape_stealth_browser: async a => tools.scrape({ ...a, action: "search" }),
   scrape_scrapy_bulk: async a => tools.scrape({ ...a, action: "bulk" }),
-  scrape_hybrid_orchestrator: async a => tools.scrape({ ...a, action: "auto" })
+  scrape_hybrid_orchestrator: async a => tools.scrape({ ...a, action: "auto" }),
+
+  tunnel_diagnostics: async () => {
+    try {
+      const wd = await getWatchdogStatus();
+      let recentIncidents = [];
+      try {
+        const incFile = path.join(LOG_DIR, "incidents.jsonl");
+        if (fs.existsSync(incFile)) {
+          recentIncidents = fs.readFileSync(incFile, "utf8").trim().split(/\r?\n/).filter(Boolean).slice(-10).map(l => {
+            try { return JSON.parse(l); } catch { return { raw: l }; }
+          });
+        }
+      } catch {}
+      return ok(JSON.stringify({
+        build: rt.BUILD,
+        serverPid: process.pid,
+        activeHttpPort: ACTIVE_HTTP_PORT,
+        processElevated: await checkIsAdminProcess(),
+        adminModeEnabled: ADMIN_MODE,
+        adminPasswordRequired: hasAdminPasswordConfigured(),
+        nativeAccelerated: rt.hasNativeHelper(),
+        publicHosts: Array.from(PUBLIC_ALLOWED_HOSTS),
+        watchdog: wd,
+        recentIncidents
+      }, null, 2));
+    } catch (e) { return err("tunnel_diagnostics failed: " + e.message); }
+  },
+
+  active_window: async () => {
+    try {
+      if (rt.hasNativeHelper()) {
+        try { return ok(JSON.stringify(await rt.runNative("active_window"), null, 2)); } catch {}
+      }
+      const r = await ps(`if (-not ('MCPilotFG' -as [type])) { Add-Type 'using System;using System.Runtime.InteropServices;using System.Text;public class MCPilotFG{[DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern int GetWindowText(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);}' }; $h=[MCPilotFG]::GetForegroundWindow(); if($h -eq [IntPtr]::Zero){'{"active":false}'}else{$sb=New-Object System.Text.StringBuilder 512;[void][MCPilotFG]::GetWindowText($h,$sb,512);[uint32]$p=0;[void][MCPilotFG]::GetWindowThreadProcessId($h,[ref]$p);$pn=(Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName;[PSCustomObject]@{active=$true;pid=$p;process=$pn;title=$sb.ToString();engine='powershell'}|ConvertTo-Json -Compress}`, 10000);
+      return ok(r.trim() || '{"active":false}');
+    } catch (e) { return err("active_window failed: " + e.message); }
+  },
+
+  port_owners: async a => {
+    try {
+      const pFilter = Number.isInteger(Number(a?.port)) && Number(a.port) > 0 ? Number(a.port) : null;
+      const wherePort = pFilter ? `| Where-Object { $_.LocalPort -eq ${pFilter} }` : "";
+      const r = await ps(`$procs=@{}; Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $procs[[int]$_.Id] = $_.ProcessName }; Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue ${wherePort} | Sort-Object LocalPort | Select-Object @{N='Port';E={$_.LocalPort}},@{N='Address';E={$_.LocalAddress}},@{N='PID';E={$_.OwningProcess}},@{N='Process';E={$procs[[int]$_.OwningProcess]}} | Format-Table -AutoSize | Out-String`, 15000);
+      return ok(r.trim() || "No listening TCP ports found.");
+    } catch (e) { return err("port_owners failed: " + e.message); }
+  },
+
+  environment_snapshot: async () => {
+    try {
+      const bins = ["node", "rustc", "cargo", "rg", "git", "python", "gh", "cloudflared"];
+      const checkCmd = process.platform === "win32" ? "where.exe" : "which";
+      const found = {};
+      await Promise.all(bins.map(b => new Promise(resolve => {
+        execFile(checkCmd, [b], { windowsHide: true, timeout: 1500 }, (e, out) => {
+          const line = String(out || "").split(/\r?\n/).map(s => s.trim()).find(Boolean);
+          found[b] = (!e && line) ? line : null;
+          resolve();
+        });
+      })));
+      return ok(JSON.stringify({
+        build: rt.BUILD,
+        cwd: process.cwd(),
+        serverDir: __dirname,
+        platform: process.platform,
+        arch: process.arch,
+        cpus: os.cpus().length,
+        freeRamMB: Math.round(os.freemem() / 1048576),
+        totalRamMB: Math.round(os.totalmem() / 1048576),
+        processElevated: await checkIsAdminProcess(),
+        adminModeEnabled: ADMIN_MODE,
+        adminPasswordRequired: hasAdminPasswordConfigured(),
+        nativeAccelerated: rt.hasNativeHelper(),
+        toolchains: found
+      }, null, 2));
+    } catch (e) { return err("environment_snapshot failed: " + e.message); }
+  }
 };
 
 // ─── Tool Definitions ────────────────────────────
@@ -2614,10 +2976,21 @@ const toolDefs = [
   // 🔐 1. ADMIN & SERVER ELEVATION CONTROL
   {
     name: "toggle_admin_mode",
-    desc: "[🔐 ADMIN] Toggle Windows Administrator Elevation Mode (ON/OFF). Enabling gives the AI full Administrator privileges to execute elevated terminal & system commands.",
-    schema: { enable: { type: "boolean" } },
+    desc: "[🔐 ADMIN] Toggle Windows Administrator Elevation Mode (ON/OFF). When enabling (enable: true), ALWAYS ask the user for the admin password first and pass it in `password`.",
+    schema: {
+      enable: { type: "boolean" },
+      password: { type: "string", format: "password", description: "Admin elevation password (ask user first; required when enabling and configured)" }
+    },
     required: [],
     ro: false
+  },
+  {
+    name: "tunnel_diagnostics",
+    mcpName: "admin_tunnel_diagnostics",
+    desc: "[🔐 ADMIN] Inspect live Cloudflare tunnel protocol, active connections, canary latency, watchdog state, recent incidents, and host elevation/native status.",
+    schema: {},
+    required: [],
+    ro: true
   },
   {
     name: "check_admin_status",
@@ -2746,6 +3119,7 @@ const toolDefs = [
   { name: "ui_find", desc: "[🖥️ DESKTOP] Find UI elements by name or type", schema: { window_title: { type: "string" }, name: { type: "string" }, control_type: { type: "string" } }, required: ["window_title"], ro: true },
   { name: "ui_click", desc: "[🖥️ DESKTOP] Click UI element by name", schema: { window_title: { type: "string" }, name: { type: "string" }, control_type: { type: "string" } }, required: ["window_title", "name"], ro: false },
   { name: "ui_read", desc: "[🖥️ DESKTOP] Read text values from window UI elements", schema: { window_title: { type: "string" } }, required: ["window_title"], ro: true },
+  { name: "active_window", mcpName: "desktop_active_window", desc: "[🖥️ DESKTOP] Get the currently focused foreground window (PID, process name, title, className, screen rect) via sub-millisecond native Rust Win32 API.", schema: {}, required: [], ro: true },
 
   // 🖥️ 5. SYSTEM DIAGNOSTICS & OS HARDWARE
   { name: "system_info", desc: "[🖥️ SYSTEM] Get system specs & memory info", schema: {}, required: [], ro: true },
@@ -2880,6 +3254,24 @@ const toolDefs = [
     required: [],
     ro: true
   },
+  {
+    name: "port_owners",
+    mcpName: "system_port_owners",
+    desc: "[🖥️ SYSTEM] List listening TCP ports mapped to owning PIDs and process names",
+    schema: {
+      port: { type: "number", description: "Optional local TCP port number to filter" }
+    },
+    required: [],
+    ro: true
+  },
+  {
+    name: "environment_snapshot",
+    mcpName: "system_environment_snapshot",
+    desc: "[🖥️ SYSTEM] Inspect installed toolchains (node, rustc, cargo, rg, git, python, gh, cloudflared), host CPU/RAM, and native/admin status",
+    schema: {},
+    required: [],
+    ro: true
+  }
 ];
 
 // ─── RESOURCES & PROMPTS DEFINITIONS ─────────────
@@ -2983,7 +3375,7 @@ async function handleRpc(method, params, id) {
     }
     if (targetUri === "system://logs") {
       const rawText = fs.existsSync(LOG_FILE) ? fs.readFileSync(LOG_FILE, "utf-8") : "No log file found.";
-      const text = rawText.split(AUTH_TOKEN).join("[REDACTED]");
+      const text = redactSecrets(rawText);
       return { jsonrpc: "2.0", id, result: { contents: [{ uri: targetUri, mimeType: "text/plain", text }] } };
     }
     return { jsonrpc: "2.0", id, error: { code: -32602, message: `Resource not found: ${targetUri}` } };
@@ -3136,6 +3528,9 @@ function serveDashboardAsset(res, fileName) {
     "/dashboard": ["dashboard/index.html", "text/html; charset=utf-8"],
     "/assets/app.css": ["dashboard/app.css", "text/css; charset=utf-8"],
     "/assets/app.js": ["dashboard/app.js", "text/javascript; charset=utf-8"],
+    "/health": ["dashboard/health.html", "text/html; charset=utf-8"],
+    "/assets/health.css": ["dashboard/health.css", "text/css; charset=utf-8"],
+    "/assets/health.js": ["dashboard/health.js", "text/javascript; charset=utf-8"],
     "/favicon.svg": ["dashboard/favicon.svg", "image/svg+xml"]
   };
   const entry = fileMap[fileName];
@@ -3151,9 +3546,9 @@ function serveDashboardAsset(res, fileName) {
   return true;
 }
 
-function getWatchdogStatus() {
+function getWatchdogStatus(timeoutMs = 1200) {
   return new Promise(resolve => {
-    const request = http.get("http://127.0.0.1:27878/status", { timeout: 1200 }, response => {
+    const request = http.get("http://127.0.0.1:27878/status", { timeout: timeoutMs }, response => {
       let body = "";
       response.on("data", chunk => { if (body.length < 65536) body += chunk; });
       response.on("end", () => {
@@ -3166,6 +3561,92 @@ function getWatchdogStatus() {
     request.on("error", () => resolve({ reachable: false }));
     request.on("timeout", () => { request.destroy(); resolve({ reachable: false }); });
   });
+}
+
+const _wdTunnelCache = { at: 0, inflight: null, data: null };
+function sanitizeTunnelPublic(wd) {
+  if (!wd || wd.reachable !== true || wd.tunnelEnabled !== true) return null;
+  const ready = wd.tunnel && wd.tunnel.ready;
+  const canary = wd.tunnel && wd.tunnel.canary;
+  return {
+    connected: !!(ready && ready.ok) && !!(wd.managedPids && wd.managedPids.tunnel),
+    protocol: (wd.tunnel && wd.tunnel.protocol) || null,
+    connections: ready && typeof ready.connections === "number" ? ready.connections : 0,
+    networkUp: wd.tunnel ? wd.tunnel.networkUp === true : null,
+    canaryOk: canary ? canary.ok === true : null,
+    canaryMs: canary && typeof canary.lastMs === "number" ? Math.round(canary.lastMs * 10) / 10 : null
+  };
+}
+function getPublicTunnelHealth(awaitFresh = false) {
+  const fresh = Date.now() - _wdTunnelCache.at < 3000;
+  if (fresh) return Promise.resolve(_wdTunnelCache.data);
+  if (!_wdTunnelCache.inflight) {
+    _wdTunnelCache.inflight = getWatchdogStatus(awaitFresh ? 350 : 120)
+      .then(wd => {
+        _wdTunnelCache.data = sanitizeTunnelPublic(wd);
+        _wdTunnelCache.at = Date.now();
+        return _wdTunnelCache.data;
+      })
+      .catch(() => _wdTunnelCache.data)
+      .finally(() => { _wdTunnelCache.inflight = null; });
+  }
+  return awaitFresh ? _wdTunnelCache.inflight : Promise.resolve(_wdTunnelCache.data);
+}
+
+const LIVE_TRANSFER_MAX = 14;
+let liveTransferSeq = 0;
+const liveActiveCalls = new Map();
+const liveRecentTransfers = [];
+
+function beginLiveTransfer(toolName, transport) {
+  const def = findToolDefinition(toolName);
+  const resolved = def ? def.name : String(toolName || "unknown").slice(0, 64);
+  const category = def ? describeToolCategory(def) : "Utilities";
+  liveTransferSeq += 1;
+  const seq = liveTransferSeq;
+  liveActiveCalls.set(seq, {
+    seq,
+    startedAt: Date.now(),
+    ts: new Date().toISOString(),
+    tool: resolved,
+    category,
+    transport: transport || "http"
+  });
+  return seq;
+}
+
+function endLiveTransfer(seq, okFlag, byteCount = 0) {
+  if (!seq) return;
+  const entry = liveActiveCalls.get(seq);
+  liveActiveCalls.delete(seq);
+  if (!entry) return;
+  liveRecentTransfers.unshift({
+    seq: entry.seq,
+    ts: new Date().toISOString(),
+    tool: entry.tool,
+    category: entry.category,
+    transport: entry.transport,
+    status: okFlag ? "ok" : "error",
+    ms: Math.max(1, Date.now() - entry.startedAt),
+    bytes: Math.max(0, Number(byteCount) || 0)
+  });
+  if (liveRecentTransfers.length > LIVE_TRANSFER_MAX) liveRecentTransfers.length = LIVE_TRANSFER_MAX;
+}
+
+function getLiveActivitySnapshot() {
+  const now = Date.now();
+  return {
+    totalCalls: liveTransferSeq,
+    activeCount: liveActiveCalls.size,
+    active: Array.from(liveActiveCalls.values()).map(item => ({
+      seq: item.seq,
+      tool: item.tool,
+      category: item.category,
+      transport: item.transport,
+      elapsedMs: Math.max(0, now - item.startedAt)
+    })),
+    recent: liveRecentTransfers.slice(0, LIVE_TRANSFER_MAX)
+  };
 }
 
 function restartManagedServer() {
@@ -3238,6 +3719,11 @@ async function handleUpload(req, res, parsedUrl) {
     return;
   }
   const resolvedPath = path.resolve(targetPath);
+  const blockedUpload = rt.pathPolicy("overwrite", resolvedPath);
+  if (blockedUpload) {
+    sendJson(res, 403, { ok: false, error: blockedUpload });
+    return;
+  }
   try {
     const declared = Number(req.headers["content-length"]) || 0;
     const fsInfo = fs.statfsSync(path.parse(resolvedPath).root);
@@ -3399,6 +3885,11 @@ function startHttpServer(port) {
     }
 
     const clientIp = getClientIp(req);
+    if (!isAllowedHostHeader(req)) {
+      logMessage("MISDIRECTED_HOST", "Rejected request with disallowed Host header", { host: String(req.headers.host || "").slice(0, 120), ip: clientIp });
+      sendJson(res, 421, { ok: false, error: "Misdirected Request: disallowed Host header." });
+      return;
+    }
     let parsedUrl;
     try {
       parsedUrl = new URL(req.url, 'http://localhost');
@@ -3425,14 +3916,19 @@ function startHttpServer(port) {
       logMessage("HTTP_ABORT", req.method + " " + pathname + " - connection closed before the response finished after " + (Date.now() - startTime) + "ms (client or tunnel dropped it)", { ip: isLoopback(clientIp) ? "loopback" : clientIp });
     });
 
-    // 1. IP Security Lockout Check
-    if (isIpLocked(clientIp) && !checkAuth(req)) {
+    // 1. IP Security Lockout Check (enforced strictly before auth attempts on non-session requests)
+    if (isIpLocked(clientIp) && !isBrowserSession(req)) {
       logLockoutOnce(clientIp);
-      sendJson(res, 429, { ok: false, error: "Too many failed authentication attempts. IP locked out for 15 minutes." });
+      sendJson(res, 429, { ok: false, error: "Too many failed authentication attempts. IP temporarily locked out." }, { "Retry-After": "900" });
       return;
     }
 
     if (req.method === "POST" && pathname === "/api/session") {
+      const th = checkAuthThrottle(clientIp, "login", 12, 60000);
+      if (!th.allowed) {
+        sendJson(res, 429, { ok: false, error: "Too many sign-in attempts. Wait before retrying." }, { "Retry-After": String(th.retryAfterSec) });
+        return;
+      }
       if (req.headers.origin && !res.hasHeader("Access-Control-Allow-Origin")) {
         sendJson(res, 403, { ok: false, error: "Origin is not allowed." });
         return;
@@ -3477,12 +3973,20 @@ function startHttpServer(port) {
       return;
     }
 
-    if (req.method === "GET" && (pathname === "/app" || pathname === "/dashboard" || pathname === "/assets/app.css" || pathname === "/assets/app.js" || pathname === "/favicon.svg")) {
+    if (req.method === "GET" && (pathname === "/app" || pathname === "/dashboard" || pathname === "/assets/app.css" || pathname === "/assets/app.js" || pathname === "/assets/health.css" || pathname === "/assets/health.js" || pathname === "/favicon.svg")) {
       if (serveDashboardAsset(res, pathname)) return;
     }
 
     if (req.method === "GET" && pathname === "/" && (req.headers.accept || "").includes("text/html")) {
       if (serveDashboardAsset(res, "/app")) return;
+    }
+
+    if (pathname === "/register" || pathname === "/authorize" || pathname === "/authorize/decision" || pathname === "/token") {
+      const thOauth = checkAuthThrottle(clientIp, "oauth", 30, 60000);
+      if (!thOauth.allowed) {
+        sendJson(res, 429, { error: "temporarily_unavailable", error_description: "Too many OAuth requests. Slow down and retry." }, { "Retry-After": String(thOauth.retryAfterSec) });
+        return;
+      }
     }
 
     const oauthHandled = await oauth.handle(req, res, pathname, parsedUrl, {
@@ -3502,6 +4006,11 @@ function startHttpServer(port) {
 
     const publicHealth = req.method === "GET" && (pathname === "/health" || pathname === "/");
     if (!publicHealth && !checkAuth(req)) {
+      const thUnauth = checkAuthThrottle(clientIp, "unauth", 40, 60000);
+      if (!thUnauth.allowed) {
+        sendJson(res, 429, { ok: false, error: "Too many unauthorized requests." }, { "Retry-After": String(thUnauth.retryAfterSec) });
+        return;
+      }
       if (req.headers["authorization"] || req.headers["x-api-key"] || req.headers["x-token"] || req.headers["x-mcpilot-token"]) registerAuthFailure(clientIp);
       sendJson(res, 401, { ok: false, error: "Unauthorized." }, {
         "WWW-Authenticate": 'Bearer realm="mcpilot", resource_metadata="' + requestOrigin(req) + '/.well-known/oauth-protected-resource"'
@@ -3514,6 +4023,10 @@ function startHttpServer(port) {
     if (req.method === "GET" || req.method === "HEAD") {
       const isSseReq = pathname === "/sse" || (pathname === "/mcp" && req.headers["accept"]?.includes("text/event-stream"));
       if (isSseReq) {
+        if (sseSessions.size >= 200) {
+          sendJson(res, 503, { ok: false, error: "Too many active SSE streams." });
+          return;
+        }
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache, no-transform",
@@ -3543,6 +4056,11 @@ function startHttpServer(port) {
         }
 
         const resolvedPath = path.resolve(targetPath);
+        const secWhy = rt.secretReadPolicy("download", resolvedPath);
+        if (secWhy) {
+          sendJson(res, 403, { ok: false, error: secWhy });
+          return;
+        }
         if (!fs.existsSync(resolvedPath)) {
           sendJson(res, 404, { ok: false, error: `File not found: ${resolvedPath}` });
           return;
@@ -3601,10 +4119,11 @@ function startHttpServer(port) {
           return;
         }
 
+        const asciiName = filename.replace(/[^A-Za-z0-9._-]/g, "_") || "download.bin";
         res.writeHead(200, {
           "Content-Length": totalSize,
           "Content-Type": "application/octet-stream",
-          "Content-Disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
+          "Content-Disposition": `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
           "Accept-Ranges": "bytes",
         });
 
@@ -3639,6 +4158,8 @@ function startHttpServer(port) {
           ...(isLoopback(clientIp) ? { stats: rt.stats() } : {}),
           memoryMb: process.memoryUsage().rss / (1024 * 1024),
           adminModeEnabled: ADMIN_MODE,
+          adminPasswordRequired: hasAdminPasswordConfigured(),
+          nativeAccelerated: rt.hasNativeHelper(),
           canStopServices: isLoopback(req.socket?.remoteAddress) && isLoopbackHost(req.headers.host),
           processElevated: await checkIsAdminProcess(),
           watchdog: {
@@ -3677,6 +4198,7 @@ function startHttpServer(port) {
       }
 
       if (pathname === "/api/peer/status") {
+        if (!hasScope(req, "read")) { sendJson(res, 403, { ok: false, error: "The read scope is required." }); return; }
         const peer = readPeerProfile();
         if (!peer) { sendJson(res, 200, { configured: false, online: false, error: "Configure PC2 first." }); return; }
         const probeStarted = Date.now();
@@ -3739,7 +4261,7 @@ function startHttpServer(port) {
         let lines = [];
         try {
           const logText = fs.existsSync(LOG_FILE) ? fs.readFileSync(LOG_FILE, "utf8") : "";
-          lines = logText.split(/\r?\n/).filter(Boolean).slice(-count).map(line => line.split(AUTH_TOKEN).join("[REDACTED]"));
+          lines = logText.split(/\r?\n/).filter(Boolean).slice(-count).map(line => redactSecrets(line));
         } catch {}
         sendJson(res, 200, { lines });
         return;
@@ -3788,8 +4310,18 @@ function startHttpServer(port) {
         sendJson(res, 200, {
           tools: toolDefs.map(tool => {
             const risk = describeToolRisk(tool);
+            let prefix = "";
+            if (tool.desc.includes("[🔐 ADMIN]")) prefix = "admin_";
+            else if (tool.desc.includes("[🌐 WEB SCRAPING]")) prefix = "web_";
+            else if (tool.desc.includes("[📁 FILE SYSTEM]")) prefix = "file_";
+            else if (tool.desc.includes("[⚡ TERMINAL]")) prefix = "terminal_";
+            else if (tool.desc.includes("[🖥️ DESKTOP]")) prefix = "desktop_";
+            else if (tool.desc.includes("[🖥️ SYSTEM]")) prefix = "system_";
+            else if (tool.desc.includes("[📦 UTILS]")) prefix = "utils_";
+            const mcpName = tool.mcpName || (tool.name.startsWith(prefix) ? tool.name : `${prefix}${tool.name}`);
             return {
               name: tool.name,
+              mcpName,
               description: tool.desc,
               category: describeToolCategory(tool),
               readOnly: !!tool.ro,
@@ -3802,15 +4334,33 @@ function startHttpServer(port) {
         return;
       }
 
+      const fmt = (parsedUrl.searchParams.get("format") || "").toLowerCase();
+      const acceptHdr = String(req.headers.accept || "").toLowerCase();
+      if (req.method === "GET" && pathname === "/health" && (fmt === "html" || (fmt !== "json" && acceptHdr.includes("text/html")))) {
+        if (serveDashboardAsset(res, "/health")) return;
+      }
+
+      const wantLiveTunnel = parsedUrl.searchParams.get("live") === "1";
+      const tunnelPublic = await getPublicTunnelHealth(wantLiveTunnel);
+
       // The public health response intentionally omits machine and privilege details.
+      const transportMode = req.headers["cf-connecting-ip"]
+        ? "cloudflare-tunnel"
+        : (isLoopback(clientIp) ? "loopback" : "lan");
       sendJson(res, 200, {
         status: "ok",
         service: "mcpilot",
         version: VERSION,
         build: rt.BUILD,
         protocol: "mcp-streamable-http",
+        tools: toolDefs.length,
+        uptimeSeconds: Math.floor(process.uptime()),
+        transport: transportMode,
+        ...(tunnelPublic ? { tunnel: tunnelPublic } : {}),
+        ...(wantLiveTunnel ? { activity: getLiveActivitySnapshot() } : {}),
+        timestamp: new Date().toISOString(),
         ...(isLoopback(clientIp) && !req.headers["cf-connecting-ip"] ? { stats: rt.stats() } : {})
-      });
+      }, { "Cache-Control": "no-store" });
       return;
     }
 
@@ -3857,8 +4407,13 @@ function startHttpServer(port) {
       try {
         fs.writeFileSync(tempPath, JSON.stringify(nextConfig, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
         replaceFileAtomically(tempPath, APP_CONFIG_FILE);
+        if (process.platform === "win32") {
+          const account = `${process.env.USERDOMAIN || os.hostname()}\\${process.env.USERNAME || os.userInfo().username}`;
+          execFile("icacls.exe", [APP_CONFIG_FILE, "/inheritance:r", "/grant:r", `${account}:(F)`, "SYSTEM:(F)"], { windowsHide: true, timeout: 5000 }, () => {});
+        }
         APP_CONFIG = nextConfig;
         ALLOWED_ORIGINS = new Set([...APP_CONFIG.allowedOrigins, ...ENV_ALLOWED_ORIGINS]);
+        PUBLIC_ALLOWED_HOSTS = loadConfiguredPublicHosts();
         logMessage("SETTINGS_UPDATED", "Control room settings were updated.");
       } catch (error) {
         try { fs.unlinkSync(tempPath); } catch {}
@@ -3973,7 +4528,7 @@ function startHttpServer(port) {
     if (req.method === "POST") {
       let payload;
       try {
-        const body = await readRequestBody(req, 2 * 1024 * 1024);
+        const body = await readRequestBody(req, 16 * 1024 * 1024);
         payload = JSON.parse(body || "{}");
       } catch (error) {
         sendJson(res, error.statusCode || 400, {
@@ -4005,7 +4560,7 @@ function startHttpServer(port) {
           return;
         }
         const reqArgs = payload.args || {};
-        const maxResultChars = reqArgs.unlimited === true ? 500000 : (Number(reqArgs.max_chars) > 90000 ? Math.min(Number(reqArgs.max_chars), 1000000) : undefined);
+        const maxResultChars = reqArgs.unlimited === true ? 0 : (Number(reqArgs.max_chars) > 0 ? Number(reqArgs.max_chars) : undefined);
         const isCanary = isLoopback(clientIp) && req.headers["x-mcpilot-canary"] === "1" && resolvedName === "ping";
         const auditId = isCanary ? null : rt.newId();
         if (!isCanary) {
@@ -4015,17 +4570,20 @@ function startHttpServer(port) {
           rt.audit({ ev: "call", ...auditRec });
         }
         const callStart = Date.now();
+        const routeTransport = req.headers["cf-connecting-ip"] ? "tunnel" : (isLoopback(clientIp) ? "local" : "lan");
+        const liveId = isCanary ? 0 : beginLiveTransfer(toolName, routeTransport);
         let result;
         try {
-          result = await rt.withContext({ maxResultChars }, async () => rt.capResult(await handler(reqArgs)));
+          result = await rt.withContext({ maxResultChars, unlimited: reqArgs.unlimited === true, clientIp, transport: "http" }, async () => rt.capResult(await handler(reqArgs)));
         } catch (error) {
           result = { isError: true, content: [{ type: "text", text: error.message || "Tool execution failed." }] };
         }
+        const text = result.content && result.content[0] ? result.content[0].text || "" : "";
         if (!isCanary) {
+          endLiveTransfer(liveId, !result.isError, Buffer.byteLength(String(text), "utf8"));
           logMessage("TOOL_EXEC", "Tool '" + toolName + "' completed in " + (Date.now() - callStart) + "ms (isError: " + !!result.isError + ")");
           rt.audit({ ev: "done", id: auditId, tool: toolName, ms: Date.now() - callStart, ok: !result.isError });
         }
-        const text = result.content && result.content[0] ? result.content[0].text || "" : "";
         sendJson(res, 200, { ok: !result.isError, content: text, isError: !!result.isError, error: result.isError ? text : undefined });
         return;
       }
@@ -4054,27 +4612,34 @@ function startHttpServer(port) {
           return { jsonrpc: "2.0", id: rpcItem.id ?? null, error: { code: -32003, message: "The " + requiredScope + " scope is required." } };
         }
         const rpcArgs = (rpcItem.params && rpcItem.params.arguments) || {};
-        const maxResultChars = rpcArgs.unlimited === true ? 500000 : (Number(rpcArgs.max_chars) > 90000 ? Math.min(Number(rpcArgs.max_chars), 1000000) : undefined);
+        const maxResultChars = rpcArgs.unlimited === true ? 0 : (Number(rpcArgs.max_chars) > 0 ? Number(rpcArgs.max_chars) : undefined);
         let auditId = null;
+        let liveId = 0;
+        const routeTransport = req.headers["cf-connecting-ip"] ? "tunnel" : (isLoopback(clientIp) ? "local" : "lan");
         if (method === "tools/call") {
           const callerContext = authContext(req) || {};
           auditId = rt.newId();
-          const auditRec = { id: auditId, ip: isLoopback(clientIp) ? "loopback" : clientIp, auth: callerContext.type, client: callerContext.clientId, tool: String(rpcItem.params && rpcItem.params.name || ""), args: rt.auditSummary(rpcArgs) };
+          const calledName = String(rpcItem.params && rpcItem.params.name || "");
+          const auditRec = { id: auditId, ip: isLoopback(clientIp) ? "loopback" : clientIp, auth: callerContext.type, client: callerContext.clientId, tool: calledName, args: rt.auditSummary(rpcArgs) };
           logMessage("TOOL_AUDIT", auditRec.tool, auditRec);
           rt.audit({ ev: "call", ...auditRec });
+          liveId = beginLiveTransfer(calledName, routeTransport);
         }
         const callStart = Date.now();
-        const resp = await rt.withContext({ ...rpcContextBase, sse: canSse, maxResultChars }, () => handleRpc(method, rpcItem.params || {}, rpcItem.id));
+        const resp = await rt.withContext({ ...rpcContextBase, sse: canSse, maxResultChars, unlimited: rpcArgs.unlimited === true, clientIp, transport: "http" }, () => handleRpc(method, rpcItem.params || {}, rpcItem.id));
         if (method === "tools/call") {
+          const okRpc = !(resp && (resp.error || (resp.result && resp.result.isError)));
+          const rpcText = resp && resp.result && resp.result.content && resp.result.content[0] ? String(resp.result.content[0].text || "") : "";
+          endLiveTransfer(liveId, okRpc, Buffer.byteLength(rpcText, "utf8"));
           logMessage("MCP_TOOL_CALL", "Tool '" + String(rpcItem.params && rpcItem.params.name || "") + "' executed in " + (Date.now() - callStart) + "ms");
-          rt.audit({ ev: "done", id: auditId, tool: String(rpcItem.params && rpcItem.params.name || ""), ms: Date.now() - callStart, ok: !(resp && (resp.error || (resp.result && resp.result.isError))) });
+          rt.audit({ ev: "done", id: auditId, tool: String(rpcItem.params && rpcItem.params.name || ""), ms: Date.now() - callStart, ok: okRpc });
         }
         return resp;
       };
 
       if (Array.isArray(payload)) {
-        if (payload.length === 0 || payload.length > 50) {
-          sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32600, message: "JSON-RPC batch array must have 1 to 50 items." } });
+        if (payload.length === 0 || payload.length > 200) {
+          sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32600, message: "JSON-RPC batch array must have 1 to 200 items." } });
           return;
         }
         const responses = (await Promise.all(payload.map(item => executeSingleRpc(item, false)))).filter(Boolean);
@@ -4126,7 +4691,9 @@ function startHttpServer(port) {
   server.requestTimeout = 0;
   server.timeout = 0;
   const bindHost = process.env.MCPILOT_BIND || "127.0.0.1";
+  ACTIVE_HTTP_PORT = port;
   server.listen(port, bindHost, () => {
+    checkIsAdminProcess().catch(() => {});
     logMessage("SERVER_START", `MCPilot v${VERSION} running on http://${bindHost}:${port} (${toolDefs.length} tools)`);
   });
 }
@@ -4172,7 +4739,7 @@ if (args.includes("--self-check")) {
     if (!line.trim()) return;
     try {
       const rpc = JSON.parse(line);
-      const response = await handleRpc(rpc.method, rpc.params || {}, rpc.id);
+      const response = await rt.withContext({ clientIp: "127.0.0.1", transport: "stdio" }, () => handleRpc(rpc.method, rpc.params || {}, rpc.id));
       if (response) {
         process.stdout.write(JSON.stringify(response) + "\n");
       }
