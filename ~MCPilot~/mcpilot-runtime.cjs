@@ -669,7 +669,11 @@ function secretReadPolicy(op, target) {
   }
   return null;
 }
-function protectedPid(pid) { return pid === process.pid || pid === process.ppid; }
+function protectedPid(pid) {
+  const wPid = Number(process.env.MCPILOT_WATCHDOG_PID) || 0;
+  const pPid = Number(process.ppid) || 0;
+  return pid === process.pid || (pPid > 0 && pid === pPid) || (wPid > 0 && pid === wPid) || (_nativeProc && pid === _nativeProc.pid);
+}
 
 const CATASTROPHIC = [
   [/\b(Format-Volume|Clear-Disk|Initialize-Disk)\b/i, "disk formatting or wiping"],
@@ -677,11 +681,22 @@ const CATASTROPHIC = [
   [/\bformat(\.com)?\s+[a-z]:/i, "format <drive>"],
   [/\bvssadmin\b[\s\S]*\bdelete\s+shadows\b/i, "deleting shadow copies"],
   [/\bbcdedit\b[\s\S]*\/(delete|deletevalue)\b/i, "bcdedit delete"],
+  [/\b(bootrec|bootsect)\b/i, "boot sector / BCD modification"],
+  [/\bmountvol\b[^\n;|&]*\/d\b/i, "unmounting/deleting volume mount points"],
   [/\bcipher\b[\s\S]*\/w[:\s]/i, "cipher /w (wiping free space)"],
   [/(Remove-Item|\brm\b|\bdel\b|\brd\b|\brmdir\b)[^\n;|&]*?(-Recurse|\/s)\b[^\n;|&]*?\s["']?[a-z]:\\?["']?(\s|$)/i, "a recursive delete of a drive root"],
   [/(Remove-Item|\brm\b|\bdel\b|\brd\b|\brmdir\b)[^\n;|&]*?\s["']?[a-z]:\\?["']?\s[^\n;|&]*?(-Recurse|\/s)\b/i, "a recursive delete of a drive root"],
   [/(Remove-Item|\brm\b|\bdel\b|\brd\b|\brmdir\b)[^\n;|&]*?["']?[a-z]:\\(Windows|Users|Program Files( \(x86\))?)["']?(\s|$)/i, "deleting a system folder"],
-  [/\b(Stop-Process|taskkill)\b[^\n;|&]*\b(csrss|wininit|winlogon|lsass|smss)\b/i, "killing a critical Windows process"]
+  [/\b(Stop-Process|taskkill)\b[^\n;|&]*\b(csrss|wininit|winlogon|lsass|smss|services|cloudflared|mcpilot-native)\b/i, "killing a critical Windows or MCPilot service process"],
+  [/\breg\b[^\n;|&]*\b(delete|add)\b[^\n;|&]*\bHKLM\\(SAM|SECURITY|SYSTEM\\CurrentControlSet\\Control\\Lsa|SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon)\b/i, "modifying critical Windows security/boot registry keys"],
+  [/\breg\b[^\n;|&]*\bsave\b[^\n;|&]*\bHKLM\\(SAM|SECURITY|SYSTEM)\b/i, "dumping Windows credential hives"],
+  [/\b(mimikatz|sekurlsa|lsadump|procdump[^\n;|&]*lsass)\b/i, "credential dumping"],
+  [/\bSet-MpPreference\b[^\n;|&]*-(DisableRealtimeMonitoring|DisableBehaviorMonitoring|DisableIOAVProtection|DisableScriptScanning)\b/i, "disabling Windows Defender real-time protection"],
+  [/\bnetsh\b[^\n;|&]*\badvfirewall\b[^\n;|&]*state\s+off\b/i, "disabling Windows Firewall"],
+  [/\bmanage-bde\b[^\n;|&]*-(off|protectors\s+-disable|forcerecovery)\b/i, "disabling BitLocker drive encryption"],
+  [/\bwbadmin\b[^\n;|&]*\bdelete\s+(catalog|systemstatebackup|backup)\b/i, "deleting Windows backups"],
+  [/\b(schtasks(\.exe)?[^\n;|&]*\/delete[^\n;|&]*MCPilot_Watchdog|Unregister-ScheduledTask[^\n;|&]*MCPilot_Watchdog)\b/i, "deleting the MCPilot_Watchdog task"],
+  [/\b(Get-Content|gc|type|cat|more|Copy-Item|cp|copy|Move-Item|mv|move|Remove-Item|rm|del)\b[^\n;|&]*(\.(mcpilot-(token|admin-hash|oauth-clients|peer)|cloudflared\\[^\n;|&]*\.json)|\.cloudflared\\[^\n;|&]*\.json)/i, "accessing or tampering with protected MCPilot/Cloudflare credentials via shell"]
 ];
 function commandPolicy(cmd) {
   const pol = getPolicy();

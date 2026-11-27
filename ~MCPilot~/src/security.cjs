@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const http = require("http");
 const net = require("net");
 const crypto = require("crypto");
 const { execFile } = require("child_process");
@@ -392,7 +393,8 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     for (const [sid, exp] of browserSessions) {
       if (exp <= now) browserSessions.delete(sid);
     }
-  }, 5 * 60 * 1000);
+    pruneExpiredAdminSessions();
+  }, 60 * 1000);
   securityCleanupTimer.unref();
 
   function getCookie(req, name) {
@@ -479,8 +481,77 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     return context.scopes.includes(requiredScope);
   }
 
-  const adminEnabledSessions = new Set();
+  const adminEnabledSessions = new Map();
   let isProcAdminCached = null;
+  let elevationInfoCached = null;
+  const WATCHDOG_PORT = Number(process.env.MCPILOT_WATCHDOG_PORT) || 27878;
+  const TOKEN_FINGERPRINT = crypto.createHash("sha256").update(AUTH_TOKEN).digest("hex").slice(0, 16);
+  const _brokerCache = { at: 0, available: false, elevated: false, inflight: null };
+
+  function getAdminIdleTimeoutMs() {
+    const raw = Number(process.env.MCPILOT_ADMIN_IDLE_MS) || Number((rt.getPolicy && rt.getPolicy().adminIdleTimeoutMs)) || (15 * 60 * 1000);
+    if (!Number.isFinite(raw)) return 15 * 60 * 1000;
+    return Math.min(86400000, Math.max(1000, Math.round(raw)));
+  }
+
+  function watchdogCall(route, bodyObj = undefined, timeoutMs = 15000) {
+    return new Promise(resolve => {
+      const payload = bodyObj === undefined ? null : Buffer.from(JSON.stringify(bodyObj), "utf8");
+      const req = http.request(`http://127.0.0.1:${WATCHDOG_PORT}${route}`, {
+        method: payload ? "POST" : "GET",
+        timeout: timeoutMs,
+        headers: {
+          Authorization: "Bearer " + AUTH_TOKEN,
+          ...(payload ? { "Content-Type": "application/json", "Content-Length": payload.length } : {})
+        }
+      }, res => {
+        let out = "";
+        res.on("data", c => { if (out.length < 10 * 1024 * 1024) out += c; });
+        res.on("end", () => {
+          try { resolve({ statusCode: res.statusCode, data: JSON.parse(out || "{}") }); }
+          catch { resolve({ statusCode: res.statusCode, error: "Invalid watchdog JSON response." }); }
+        });
+      });
+      req.on("error", err => resolve({ error: err.message }));
+      req.on("timeout", () => { req.destroy(); resolve({ error: "Watchdog broker request timed out." }); });
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  async function canUseElevatedBroker(forceRefresh = false) {
+    if (process.platform !== "win32") return false;
+    const now = Date.now();
+    if (!forceRefresh && now - _brokerCache.at < 2000) return _brokerCache.available;
+    if (_brokerCache.inflight) return _brokerCache.inflight;
+    _brokerCache.inflight = watchdogCall("/status", undefined, 500).then(r => {
+      const ok = !!(r && r.statusCode === 200 && r.data && r.data.elevated === true && r.data.tokenFingerprint === TOKEN_FINGERPRINT);
+      _brokerCache.available = ok;
+      _brokerCache.elevated = !!(r && r.data && r.data.elevated);
+      _brokerCache.at = Date.now();
+      return ok;
+    }).catch(() => {
+      _brokerCache.available = false;
+      _brokerCache.at = Date.now();
+      return false;
+    }).finally(() => { _brokerCache.inflight = null; });
+    return _brokerCache.inflight;
+  }
+
+  function revokeWatchdogLease(sessionKey, leaseToken) {
+    if (!leaseToken && !sessionKey) return;
+    watchdogCall("/admin/lock", { sessionKey, leaseToken }, 1500).catch(() => {});
+  }
+
+  function pruneExpiredAdminSessions() {
+    const now = Date.now();
+    for (const [k, entry] of adminEnabledSessions) {
+      if (!entry || now >= entry.expiresAt) {
+        adminEnabledSessions.delete(k);
+        if (entry && entry.leaseToken) revokeWatchdogLease(k, entry.leaseToken);
+      }
+    }
+  }
 
   function getAdminSessionKey() {
     return String(rt.getContext().adminSessionKey || "global");
@@ -496,14 +567,120 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     return "shared-static";
   }
 
-  function isAdminEnabled(explicitKey) {
-    return adminEnabledSessions.has(explicitKey || getAdminSessionKey());
+  function getAdminSessionStatus(explicitKey) {
+    pruneExpiredAdminSessions();
+    const k = explicitKey || getAdminSessionKey();
+    const entry = adminEnabledSessions.get(k);
+    const idleTimeoutMs = entry ? entry.idleTimeoutMs : getAdminIdleTimeoutMs();
+    if (!entry) {
+      return { enabled: false, expiresAt: null, expiresInSec: 0, idleTimeoutMs, hasBrokerLease: false };
+    }
+    const remMs = Math.max(0, entry.expiresAt - Date.now());
+    return {
+      enabled: true,
+      expiresAt: entry.expiresAt,
+      expiresInSec: Math.ceil(remMs / 1000),
+      idleTimeoutMs,
+      hasBrokerLease: !!entry.leaseToken
+    };
   }
 
-  function setAdminEnabled(enable, explicitKey) {
+  function isAdminEnabled(explicitKey) {
+    pruneExpiredAdminSessions();
     const k = explicitKey || getAdminSessionKey();
-    if (enable) adminEnabledSessions.add(k);
-    else adminEnabledSessions.delete(k);
+    const entry = adminEnabledSessions.get(k);
+    if (!entry) return false;
+    const now = Date.now();
+    entry.lastUsedAt = now;
+    entry.expiresAt = now + (entry.idleTimeoutMs || getAdminIdleTimeoutMs());
+    return true;
+  }
+
+  function getAdminSessionLease(explicitKey) {
+    pruneExpiredAdminSessions();
+    const entry = adminEnabledSessions.get(explicitKey || getAdminSessionKey());
+    return entry && entry.leaseToken ? entry.leaseToken : null;
+  }
+
+  function setAdminEnabled(enable, explicitKey, meta = {}) {
+    const k = explicitKey || getAdminSessionKey();
+    const prev = adminEnabledSessions.get(k);
+    if (enable) {
+      const now = Date.now();
+      const idleTimeoutMs = Number(meta.idleTimeoutMs) > 0 ? Number(meta.idleTimeoutMs) : getAdminIdleTimeoutMs();
+      adminEnabledSessions.set(k, {
+        enabledAt: now,
+        lastUsedAt: now,
+        expiresAt: now + idleTimeoutMs,
+        idleTimeoutMs,
+        leaseToken: meta.leaseToken || null
+      });
+    } else {
+      adminEnabledSessions.delete(k);
+      if (prev && prev.leaseToken) revokeWatchdogLease(k, prev.leaseToken);
+    }
+  }
+
+  async function unlockAdminSession(adminKey, { password = "", callerIp = "127.0.0.1" } = {}) {
+    const idleTimeoutMs = getAdminIdleTimeoutMs();
+    const requirePassword = hasAdminPasswordConfigured();
+    if (requirePassword) {
+      const lock = checkAdminPassLockout(callerIp);
+      if (lock.locked) return { ok: false, error: `Too many invalid admin password attempts. Try again in ${lock.retryAfterSec}s.` };
+      if (!password) {
+        logMessage("ADMIN_PASS_PROMPT", "Blocked toggle_admin_mode without password; instructed caller to ask user", { ip: isLoopback(callerIp) ? "loopback" : callerIp });
+        return { ok: false, error: "ADMIN_PASSWORD_REQUIRED: Enabling Admin Mode requires the admin unlock password. You MUST ask the user to provide the admin password right now, then retry toggle_admin_mode with { enable: true, password: \"<user-provided-password>\" }. Never guess the password." };
+      }
+    }
+
+    const useBroker = await canUseElevatedBroker(true);
+    if (useBroker) {
+      const bRes = await watchdogCall("/admin/unlock", { sessionKey: adminKey, password, clientIp: callerIp, idleTimeoutMs }, 5000);
+      if (bRes && bRes.statusCode === 200 && bRes.data && bRes.data.ok) {
+        registerAdminPassSuccess(callerIp);
+        setAdminEnabled(true, adminKey, { idleTimeoutMs: bRes.data.idleTimeoutMs || idleTimeoutMs, leaseToken: bRes.data.leaseToken });
+        return { ok: true, brokerElevated: !!bRes.data.brokerElevated, idleTimeoutMs: bRes.data.idleTimeoutMs || idleTimeoutMs };
+      }
+      if (bRes && bRes.statusCode === 429) {
+        return { ok: false, error: bRes.data?.error || "Too many invalid admin password attempts." };
+      }
+      if (bRes && bRes.statusCode === 403 && bRes.data) {
+        if (bRes.data.code === "ADMIN_PASSWORD_REQUIRED") return { ok: false, error: bRes.data.error };
+        registerAdminPassFailure(callerIp);
+        logMessage("ADMIN_PASS_FAIL", "Rejected toggle_admin_mode attempt (broker verified invalid password)", { ip: isLoopback(callerIp) ? "loopback" : callerIp });
+        return { ok: false, error: bRes.data.error || "Admin password invalid." };
+      }
+    }
+
+    if (requirePassword) {
+      if (!verifyAdminPassword(password)) {
+        registerAdminPassFailure(callerIp);
+        logMessage("ADMIN_PASS_FAIL", "Rejected toggle_admin_mode attempt due to invalid admin password", { ip: isLoopback(callerIp) ? "loopback" : callerIp });
+        return { ok: false, error: "Admin password invalid. Repeated invalid attempts are rate-limited globally and per IP." };
+      }
+      registerAdminPassSuccess(callerIp);
+    }
+    setAdminEnabled(true, adminKey, { idleTimeoutMs, leaseToken: null });
+    return { ok: true, brokerElevated: false, idleTimeoutMs };
+  }
+
+  function lockAdminSession(adminKey) {
+    setAdminEnabled(false, adminKey);
+  }
+
+  async function runElevatedBrokerPs(command, timeoutMs = 120000) {
+    const sessionKey = getAdminSessionKey();
+    const leaseToken = getAdminSessionLease(sessionKey);
+    if (!leaseToken) {
+      return { ok: false, code: "ADMIN_LEASE_EXPIRED", error: "ADMIN_MODE_REQUIRED: Admin Mode is not unlocked for this session." };
+    }
+    const res = await watchdogCall("/admin/ps", { sessionKey, leaseToken, command, timeoutMs }, timeoutMs + 5000);
+    if (res && res.statusCode === 403 && res.data && res.data.code === "ADMIN_LEASE_EXPIRED") {
+      adminEnabledSessions.delete(sessionKey);
+      return { ok: false, code: "ADMIN_LEASE_EXPIRED", error: res.data.error };
+    }
+    if (res && res.statusCode === 200 && res.data) return res.data;
+    return { ok: false, stdout: "", stderr: res?.data?.error || res?.error || "Elevated broker execution failed.", code: 1 };
   }
 
   function resolveAdminSessionKey(req, suppliedSessionId = "") {
@@ -518,6 +695,27 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     return "static:" + crypto.createHash("sha256").update(AUTH_TOKEN).digest("hex").slice(0, 12);
   }
 
+  async function checkElevationInfo() {
+    if (process.platform !== "win32") {
+      const elevated = typeof process.geteuid === "function" && process.geteuid() === 0;
+      return { elevated, integrityLevel: elevated ? "root" : "user", adminSidEnabled: elevated };
+    }
+    if (elevationInfoCached !== null) return elevationInfoCached;
+    if (rt.hasNativeHelper()) {
+      try {
+        const info = await rt.runNative("elevation_info", {}, 3000);
+        if (info && typeof info.elevated === "boolean") {
+          elevationInfoCached = info;
+          isProcAdminCached = info.elevated;
+          return info;
+        }
+      } catch {}
+    }
+    const elevated = await checkIsAdminProcess();
+    elevationInfoCached = { elevated, integrityLevel: elevated ? "high" : "medium", adminSidEnabled: elevated };
+    return elevationInfoCached;
+  }
+
   async function checkIsAdminProcess() {
     if (process.platform !== "win32") return typeof process.geteuid === "function" && process.geteuid() === 0;
     if (isProcAdminCached !== null) return isProcAdminCached;
@@ -525,6 +723,7 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
       try {
         const info = await rt.runNative("elevation_status", {}, 3000);
         if (info && typeof info.elevated === "boolean") {
+          elevationInfoCached = info;
           isProcAdminCached = info.elevated;
           return isProcAdminCached;
         }
@@ -579,11 +778,19 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     getAccessClaims,
     hasScope,
     adminEnabledSessions,
+    getAdminIdleTimeoutMs,
     getAdminSessionKey,
     getAdminSessionKind,
+    getAdminSessionStatus,
+    getAdminSessionLease,
     isAdminEnabled,
     setAdminEnabled,
+    unlockAdminSession,
+    lockAdminSession,
+    canUseElevatedBroker,
+    runElevatedBrokerPs,
     resolveAdminSessionKey,
+    checkElevationInfo,
     checkIsAdminProcess,
     isProcAdminCached: () => isProcAdminCached
   };

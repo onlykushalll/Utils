@@ -42,10 +42,107 @@ const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+const TOKEN_DUPLICATE: u32 = 0x0002;
 const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+const TOKEN_GROUPS_CLASS: u32 = 2;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
+const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+const DISABLE_MAX_PRIVILEGE: u32 = 0x0001;
+const SE_GROUP_ENABLED: u32 = 0x00000004;
+const SE_GROUP_INTEGRITY: u32 = 0x00000020;
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+const CREATE_SUSPENDED: u32 = 0x00000004;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x00000400;
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const STARTF_USESHOWWINDOW: u32 = 0x00000001;
+const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000;
+const INFINITE_WAIT: u32 = 0xFFFFFFFF;
 const TH32CS_SNAPPROCESS: u32 = 0x00000002;
 const INVALID_HANDLE_VALUE: HANDLE = -1;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SID_IDENTIFIER_AUTHORITY {
+    Value: [u8; 6],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SID_AND_ATTRIBUTES {
+    Sid: *mut c_void,
+    Attributes: u32,
+}
+
+#[repr(C)]
+struct TOKEN_MANDATORY_LABEL {
+    Label: SID_AND_ATTRIBUTES,
+}
+
+#[repr(C)]
+struct STARTUPINFOW {
+    cb: u32,
+    lpReserved: *mut u16,
+    lpDesktop: *mut u16,
+    lpTitle: *mut u16,
+    dwX: u32,
+    dwY: u32,
+    dwXSize: u32,
+    dwYSize: u32,
+    dwXCountChars: u32,
+    dwYCountChars: u32,
+    dwFillAttribute: u32,
+    dwFlags: u32,
+    wShowWindow: u16,
+    cbReserved2: u16,
+    lpReserved2: *mut u8,
+    hStdInput: HANDLE,
+    hStdOutput: HANDLE,
+    hStdError: HANDLE,
+}
+
+#[repr(C)]
+struct PROCESS_INFORMATION {
+    hProcess: HANDLE,
+    hThread: HANDLE,
+    dwProcessId: u32,
+    dwThreadId: u32,
+}
+
+#[repr(C)]
+struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    PerProcessUserTimeLimit: i64,
+    PerJobUserTimeLimit: i64,
+    LimitFlags: u32,
+    MinimumWorkingSetSize: usize,
+    MaximumWorkingSetSize: usize,
+    ActiveProcessLimit: u32,
+    Affinity: usize,
+    PriorityClass: u32,
+    SchedulingClass: u32,
+}
+
+#[repr(C)]
+struct IO_COUNTERS {
+    ReadOperationCount: u64,
+    WriteOperationCount: u64,
+    OtherOperationCount: u64,
+    ReadTransferCount: u64,
+    WriteTransferCount: u64,
+    OtherTransferCount: u64,
+}
+
+#[repr(C)]
+struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    IoInfo: IO_COUNTERS,
+    ProcessMemoryLimit: usize,
+    JobMemoryLimit: usize,
+    PeakProcessMemoryUsed: usize,
+    PeakJobMemoryUsed: usize,
+}
 
 #[repr(C)]
 struct PROCESSENTRY32W {
@@ -174,6 +271,18 @@ extern "system" {
     fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
     fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
     fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    fn GetLastError() -> u32;
+    fn CreateJobObjectW(lpJobAttributes: *mut c_void, lpName: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        hJob: HANDLE,
+        JobObjectInformationClass: u32,
+        lpJobObjectInformation: *const c_void,
+        cbJobObjectInformationLength: u32,
+    ) -> BOOL;
+    fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+    fn ResumeThread(hThread: HANDLE) -> u32;
+    fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+    fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut u32) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -185,6 +294,54 @@ extern "system" {
         TokenInformation: *mut c_void,
         TokenInformationLength: u32,
         ReturnLength: *mut u32,
+    ) -> BOOL;
+    fn AllocateAndInitializeSid(
+        pIdentifierAuthority: *const SID_IDENTIFIER_AUTHORITY,
+        nSubAuthorityCount: u8,
+        nSubAuthority0: u32,
+        nSubAuthority1: u32,
+        nSubAuthority2: u32,
+        nSubAuthority3: u32,
+        nSubAuthority4: u32,
+        nSubAuthority5: u32,
+        nSubAuthority6: u32,
+        nSubAuthority7: u32,
+        pSid: *mut *mut c_void,
+    ) -> BOOL;
+    fn FreeSid(pSid: *mut c_void) -> *mut c_void;
+    fn GetLengthSid(pSid: *mut c_void) -> u32;
+    fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> BOOL;
+    fn GetSidSubAuthorityCount(pSid: *mut c_void) -> *mut u8;
+    fn GetSidSubAuthority(pSid: *mut c_void, nSubAuthority: u32) -> *mut u32;
+    fn CreateRestrictedToken(
+        ExistingTokenHandle: HANDLE,
+        Flags: u32,
+        DisableSidCount: u32,
+        SidsToDisable: *const SID_AND_ATTRIBUTES,
+        DeletePrivilegeCount: u32,
+        PrivilegesToDelete: *const c_void,
+        RestrictedSidCount: u32,
+        SidsToRestrict: *const SID_AND_ATTRIBUTES,
+        NewTokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    fn SetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: u32,
+        TokenInformation: *const c_void,
+        TokenInformationLength: u32,
+    ) -> BOOL;
+    fn CreateProcessAsUserW(
+        hToken: HANDLE,
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *mut c_void,
+        lpThreadAttributes: *mut c_void,
+        bInheritHandles: BOOL,
+        dwCreationFlags: u32,
+        lpEnvironment: *mut c_void,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
     ) -> BOOL;
 }
 
@@ -542,12 +699,31 @@ fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+}
+
+struct SidGuard(*mut c_void);
+impl Drop for SidGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { FreeSid(self.0); }
+        }
+    }
+}
+
 fn is_process_elevated() -> bool {
     unsafe {
         let mut token: HANDLE = 0;
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
+        let _tg = HandleGuard(token);
         let mut elevated: u32 = 0;
         let mut ret_len: u32 = 0;
         let ok = GetTokenInformation(
@@ -557,8 +733,218 @@ fn is_process_elevated() -> bool {
             size_of::<u32>() as u32,
             &mut ret_len,
         );
-        CloseHandle(token);
         ok != 0 && elevated != 0
+    }
+}
+
+fn get_token_integrity_rid(token: HANDLE) -> Option<u32> {
+    unsafe {
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL_CLASS, null_mut(), 0, &mut needed);
+        if needed < size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL_CLASS, buf.as_mut_ptr() as *mut c_void, needed, &mut needed) == 0 {
+            return None;
+        }
+        let tml = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        if tml.Label.Sid.is_null() {
+            return None;
+        }
+        let cnt_ptr = GetSidSubAuthorityCount(tml.Label.Sid);
+        if cnt_ptr.is_null() || *cnt_ptr == 0 {
+            return None;
+        }
+        let rid_ptr = GetSidSubAuthority(tml.Label.Sid, (*cnt_ptr - 1) as u32);
+        if rid_ptr.is_null() { None } else { Some(*rid_ptr) }
+    }
+}
+
+fn token_has_enabled_admin_sid(token: HANDLE) -> bool {
+    unsafe {
+        let nt_auth = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 5] };
+        let mut admin_sid: *mut c_void = null_mut();
+        if AllocateAndInitializeSid(&nt_auth, 2, 32, 544, 0, 0, 0, 0, 0, 0, &mut admin_sid) == 0 || admin_sid.is_null() {
+            return false;
+        }
+        let _sg = SidGuard(admin_sid);
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TOKEN_GROUPS_CLASS, null_mut(), 0, &mut needed);
+        if needed < 8 {
+            return false;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(token, TOKEN_GROUPS_CLASS, buf.as_mut_ptr() as *mut c_void, needed, &mut needed) == 0 {
+            return false;
+        }
+        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
+        let offset = size_of::<usize>();
+        let elem_size = size_of::<SID_AND_ATTRIBUTES>();
+        let max_count = buf.len().saturating_sub(offset) / elem_size;
+        for i in 0..count.min(max_count) {
+            let entry = std::ptr::read_unaligned(buf.as_ptr().add(offset + i * elem_size) as *const SID_AND_ATTRIBUTES);
+            if !entry.Sid.is_null() && (entry.Attributes & SE_GROUP_ENABLED) != 0 && EqualSid(entry.Sid, admin_sid) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn elevation_info_json() -> Json {
+    let mut m = BTreeMap::new();
+    let elevated = is_process_elevated();
+    let mut rid: Option<u32> = None;
+    let mut admin_sid_enabled = false;
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+            let _tg = HandleGuard(token);
+            rid = get_token_integrity_rid(token);
+            admin_sid_enabled = token_has_enabled_admin_sid(token);
+        }
+    }
+    let level = match rid {
+        Some(r) if r >= 0x4000 => "system",
+        Some(r) if r >= 0x3000 => "high",
+        Some(r) if r >= 0x2000 => "medium",
+        Some(_) => "low",
+        None => "unknown",
+    };
+    m.insert("elevated".into(), Json::Bool(elevated));
+    m.insert("integrityLevel".into(), Json::Str(level.into()));
+    m.insert("integrityRid".into(), rid.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null));
+    m.insert("adminSidEnabled".into(), Json::Bool(admin_sid_enabled));
+    Json::Obj(m)
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.push_str(&"\\".repeat(backslashes));
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+fn run_deelevated(exe: &str, extra_args: &[String]) -> Result<i32, String> {
+    if exe.trim().is_empty() {
+        return Err("Missing executable path for --run-deelevated.".into());
+    }
+    unsafe {
+        let mut h_self: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut h_self) == 0 {
+            return Err(format!("OpenProcessToken failed (err={})", GetLastError()));
+        }
+        let _g_self = HandleGuard(h_self);
+
+        let nt_auth = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 5] };
+        let mut admin_sid: *mut c_void = null_mut();
+        if AllocateAndInitializeSid(&nt_auth, 2, 32, 544, 0, 0, 0, 0, 0, 0, &mut admin_sid) == 0 || admin_sid.is_null() {
+            return Err(format!("AllocateAndInitializeSid(Admins) failed (err={})", GetLastError()));
+        }
+        let _g_adm = SidGuard(admin_sid);
+
+        let il_auth = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 16] };
+        let mut medium_sid: *mut c_void = null_mut();
+        if AllocateAndInitializeSid(&il_auth, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &mut medium_sid) == 0 || medium_sid.is_null() {
+            return Err(format!("AllocateAndInitializeSid(Medium) failed (err={})", GetLastError()));
+        }
+        let _g_med = SidGuard(medium_sid);
+
+        let disable_sids = [SID_AND_ATTRIBUTES { Sid: admin_sid, Attributes: 0 }];
+        let mut h_restricted: HANDLE = 0;
+        if CreateRestrictedToken(
+            h_self,
+            DISABLE_MAX_PRIVILEGE,
+            1,
+            disable_sids.as_ptr(),
+            0,
+            null(),
+            0,
+            null(),
+            &mut h_restricted,
+        ) == 0 || h_restricted == 0 {
+            return Err(format!("CreateRestrictedToken failed (err={})", GetLastError()));
+        }
+        let _g_rest = HandleGuard(h_restricted);
+
+        let tml = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES { Sid: medium_sid, Attributes: SE_GROUP_INTEGRITY },
+        };
+        let tml_size = size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(medium_sid);
+        if SetTokenInformation(h_restricted, TOKEN_INTEGRITY_LEVEL_CLASS, &tml as *const TOKEN_MANDATORY_LABEL as *const c_void, tml_size) == 0 {
+            return Err(format!("SetTokenInformation(Medium) failed (err={})", GetLastError()));
+        }
+
+        let h_job = CreateJobObjectW(null_mut(), null());
+        let _g_job = HandleGuard(h_job);
+        if h_job != 0 {
+            let mut jeli: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(h_job, JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS, &jeli as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const c_void, size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+        }
+
+        let mut cmd_parts = vec![quote_win_arg(exe)];
+        for a in extra_args {
+            cmd_parts.push(quote_win_arg(a));
+        }
+        let cmdline_str = cmd_parts.join(" ");
+        let app_w = to_wide(exe);
+        let mut cmd_w = to_wide(&cmdline_str);
+
+        let mut si: STARTUPINFOW = zeroed();
+        si.cb = size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE as u16;
+
+        let mut pi: PROCESS_INFORMATION = zeroed();
+        let ok = CreateProcessAsUserW(
+            h_restricted,
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            null_mut(),
+            null(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            return Err(format!("CreateProcessAsUserW failed (err={})", GetLastError()));
+        }
+        let _g_proc = HandleGuard(pi.hProcess);
+        let _g_thr = HandleGuard(pi.hThread);
+
+        if h_job != 0 {
+            AssignProcessToJobObject(h_job, pi.hProcess);
+        }
+        ResumeThread(pi.hThread);
+        println!("__DEELEVATED_PID__:{}", pi.dwProcessId);
+        let _ = io::stdout().flush();
+
+        WaitForSingleObject(pi.hProcess, INFINITE_WAIT);
+        let mut exit_code: u32 = 0;
+        GetExitCodeProcess(pi.hProcess, &mut exit_code);
+        Ok(exit_code as i32)
     }
 }
 
@@ -1187,11 +1573,8 @@ fn handle_request(req: &Json) -> Json {
             m.insert("uptime_ms".into(), Json::Num(unsafe { GetTickCount64() } as f64));
             Ok(Json::Obj(m))
         }
-        "elevation_status" => {
-            let mut m = BTreeMap::new();
-            m.insert("elevated".into(), Json::Bool(is_process_elevated()));
-            Ok(Json::Obj(m))
-        }
+        "elevation_status" => Ok(elevation_info_json()),
+        "elevation_info" => Ok(elevation_info_json()),
         "system_info" => op_system_info(),
         "display_info" => op_display_info(),
         "clipboard_read" => op_clipboard_read(),
@@ -1233,6 +1616,25 @@ fn handle_request(req: &Json) -> Json {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--elevation-info") {
+        println!("{}", elevation_info_json().to_json_string());
+        return;
+    }
+    if args.first().map(|s| s.as_str()) == Some("--run-deelevated") {
+        if args.len() < 2 {
+            eprintln!("Usage: mcpilot-native.exe --run-deelevated <exe> [args...]");
+            std::process::exit(2);
+        }
+        match run_deelevated(&args[1], &args[2..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("mcpilot-native --run-deelevated error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     unsafe { SetProcessDPIAware(); }
     let stdin = io::stdin();
     let stdout = io::stdout();

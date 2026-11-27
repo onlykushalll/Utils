@@ -45,10 +45,27 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
     return m;
   }
 
+  function requireAdminUnlocked(opLabel) {
+    if (sec.isAdminEnabled()) return null;
+    return err(
+      `ADMIN_MODE_REQUIRED: '${opLabel}' requires Admin Mode to be unlocked for this session. ` +
+      `You MUST ask the user for the admin unlock password and call toggle_admin_mode({ enable: true, password: "<user-provided-password>" }) first.`
+    );
+  }
+
   async function ps(command, timeoutMs = 120000, forceElevated = false, preventElevated = false) {
     const effectiveTimeout = (typeof timeoutMs === "number" && timeoutMs > 0) ? Math.min(timeoutMs, 600000) : 120000;
     const isElevated = preventElevated ? false : (forceElevated || sec.isAdminEnabled());
     const isProcAdmin = preventElevated ? false : await sec.checkIsAdminProcess();
+
+    if (isElevated && !isProcAdmin && (await sec.canUseElevatedBroker())) {
+      const bRes = await sec.runElevatedBrokerPs(command, effectiveTimeout);
+      if (!bRes.ok) {
+        const msg = [bRes.stderr && bRes.stderr.trim(), bRes.error].filter(Boolean).join("\n") || "Elevated broker execution failed.";
+        throw Object.assign(new Error(msg), { code: bRes.code || 1 });
+      }
+      return (bRes.stdout || "") + (bRes.stderr ? `\n[stderr]\n${bRes.stderr}` : "");
+    }
 
     const needsFileIsolation = (isElevated && !isProcAdmin) || /^\s*(?:#requires|using\s)/im.test(command) || /(?:^|[;\r\n|&]\s*)exit(?:\s|$)/i.test(command);
     if (process.platform === "win32" && !needsFileIsolation) {
@@ -114,49 +131,51 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
     toggle_admin_mode: async a => {
       const ctx = rt.getContext();
       const adminKey = sec.getAdminSessionKey();
-      const targetEnable = a && a.enable !== undefined ? !!a.enable : !sec.isAdminEnabled(adminKey);
+      const targetEnable = a && a.enable !== undefined ? !!a.enable : !sec.getAdminSessionStatus(adminKey).enabled;
       const callerIp = ctx.clientIp || "127.0.0.1";
-      const requirePassword = targetEnable && sec.hasAdminPasswordConfigured();
-      if (requirePassword) {
-        const lock = sec.checkAdminPassLockout(callerIp);
-        if (lock.locked) {
-          return err(`Too many invalid admin password attempts. Try again in ${lock.retryAfterSec}s.`);
-        }
+      if (targetEnable) {
         const supplied = typeof a?.password === "string" ? a.password : (typeof a?.admin_password === "string" ? a.admin_password : "");
-        if (!supplied) {
-          return err("ADMIN_PASSWORD_REQUIRED: Enabling Admin Mode requires the admin unlock password. You MUST ask the user to provide the admin password right now, then retry toggle_admin_mode with { enable: true, password: \"<user-provided-password>\" }. Never guess the password.");
-        }
-        if (!sec.verifyAdminPassword(supplied)) {
-          sec.registerAdminPassFailure(callerIp);
-          return err("Admin password invalid. Repeated invalid attempts are rate-limited globally and per IP.");
-        }
-        sec.registerAdminPassSuccess(callerIp);
-      }
-      sec.setAdminEnabled(targetEnable, adminKey);
-      const activeNow = sec.isAdminEnabled(adminKey);
-      const isProcAdmin = await sec.checkIsAdminProcess();
-      if (activeNow) {
+        const unlock = await sec.unlockAdminSession(adminKey, { password: supplied, callerIp });
+        if (!unlock.ok) return err(unlock.error);
+        const isProcAdmin = await sec.checkIsAdminProcess();
+        const brokerElev = unlock.brokerElevated || (await sec.canUseElevatedBroker());
+        const ttlLabel = unlock.idleTimeoutMs >= 60000
+          ? `${Math.round(unlock.idleTimeoutMs / 60000)}m idle auto-lock`
+          : `${Math.round(unlock.idleTimeoutMs / 1000)}s idle auto-lock`;
+        const elevStatusText = brokerElev
+          ? "Elevated Watchdog Broker Active (de-elevated server — headless zero-UAC admin execution active)"
+          : (isProcAdmin
+              ? "Administrator Process (zero UAC prompts — seamless headless elevation active)"
+              : "Standard User Process (WARNING: elevated calls require interactive UAC approval unless MCPilot_Watchdog is configured with Highest Privileges via scripts\\Configure-Elevation.ps1)");
         return ok(
           `🚨 [ADMIN MODE ENABLED] 🚨\n` +
-          `Session Isolation: active (${sec.getAdminSessionKind(adminKey)}; ${sec.adminEnabledSessions.size} total elevated session(s))\n` +
-          `Server Process Elevation Status: ${isProcAdmin ? "Administrator Process (zero UAC prompts — seamless headless elevation active)" : "Standard User Process (WARNING: elevated calls require interactive UAC approval unless MCPilot_Watchdog is configured with Highest Privileges via scripts\\Configure-Elevation.ps1)"}`
+          `Session Isolation: active (${sec.getAdminSessionKind(adminKey)}; ${ttlLabel}; ${sec.adminEnabledSessions.size} total elevated session(s))\n` +
+          `Server Process Elevation Status: ${elevStatusText}`
         );
       }
+      sec.lockAdminSession(adminKey);
+      const isProcAdmin = await sec.checkIsAdminProcess();
       return ok(`🔒 [ADMIN MODE DISABLED] 🔒\nAdministrator toggle disabled for this session (${sec.adminEnabledSessions.size} other elevated session(s)).\nServer Process Elevation Status: ${isProcAdmin ? "Administrator Process" : "Standard User Process"}`);
     },
 
     check_admin_status: async () => {
-      const isProcAdmin = await sec.checkIsAdminProcess();
-      const activeNow = sec.isAdminEnabled();
+      const elevInfo = await sec.checkElevationInfo();
+      const brokerElev = await sec.canUseElevatedBroker();
+      const adminState = sec.getAdminSessionStatus();
       return ok(JSON.stringify({
-        adminModeEnabled: activeNow,
+        adminModeEnabled: adminState.enabled,
+        adminSessionExpiresInSec: adminState.expiresInSec,
+        adminIdleTimeoutMs: adminState.idleTimeoutMs,
         sessionIsolated: true,
         sessionIsolationType: sec.getAdminSessionKind(),
         adminSessionsActive: sec.adminEnabledSessions.size,
         adminPasswordRequired: sec.hasAdminPasswordConfigured(),
         nativeAccelerated: rt.hasNativeHelper(),
-        isProcessAdmin: isProcAdmin,
-        elevationMode: isProcAdmin ? "native-elevated-no-uac" : (activeNow ? "uac-runas-interactive" : "standard-user"),
+        isProcessAdmin: elevInfo.elevated,
+        brokerElevated: brokerElev,
+        deelevated: process.env.MCPILOT_DEELEVATED === "1",
+        integrityLevel: elevInfo.integrityLevel,
+        elevationMode: brokerElev ? (adminState.enabled ? "broker-elevated-no-uac" : "deelevated-broker-locked") : (elevInfo.elevated ? "native-elevated-no-uac" : (adminState.enabled ? "uac-runas-interactive" : "standard-user")),
         platform: process.platform,
         processId: process.pid,
         username: os.userInfo().username
@@ -193,7 +212,10 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
           serverPid: process.pid,
           activeHttpPort: getActiveHttpPort(),
           processElevated: await sec.checkIsAdminProcess(),
-          adminModeEnabled: sec.isAdminEnabled(),
+          brokerElevated: await sec.canUseElevatedBroker(),
+          deelevated: process.env.MCPILOT_DEELEVATED === "1",
+          adminModeEnabled: sec.getAdminSessionStatus().enabled,
+          adminSessionExpiresInSec: sec.getAdminSessionStatus().expiresInSec,
           adminSessionsActive: sec.adminEnabledSessions.size,
           adminPasswordRequired: sec.hasAdminPasswordConfigured(),
           nativeAccelerated: rt.hasNativeHelper(),
@@ -210,6 +232,10 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
         if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter.");
         const why = rt.commandPolicy(a.command);
         if (why) return err(why);
+        if (a.elevated) {
+          const gate = requireAdminUnlocked("execute_command (elevated)");
+          if (gate) return gate;
+        }
         const wantElevated = (a.elevated || sec.isAdminEnabled()) && process.platform === "win32";
         if (wantElevated && !(await sec.checkIsAdminProcess())) {
           const timeoutMs = typeof a.timeout_ms === "number" && a.timeout_ms > 0 ? Math.min(a.timeout_ms, 600000) : 120000;
@@ -225,6 +251,10 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
         if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter.");
         const why = rt.commandPolicy(a.command);
         if (why) return err(why);
+        if (a.elevated) {
+          const gate = requireAdminUnlocked("powershell_run (elevated)");
+          if (gate) return gate;
+        }
         const wantElevated = (a.elevated || sec.isAdminEnabled()) && process.platform === "win32";
         if (wantElevated && !(await sec.checkIsAdminProcess())) {
           return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, a.timeout_ms || 0, true));
@@ -249,10 +279,19 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
         if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter.");
         const why = rt.commandPolicy(a.command);
         if (why) return err(why);
-        if (!((a.elevated || sec.isAdminEnabled()) && process.platform === "win32" && !sec.isProcAdminCached())) {
+        if (a.elevated) {
+          const gate = requireAdminUnlocked("start_process (elevated)");
+          if (gate) return gate;
+        }
+        const needElevated = (a.elevated || sec.isAdminEnabled()) && process.platform === "win32" && !(await sec.checkIsAdminProcess());
+        if (!needElevated) {
           const s = rt.startSession(a.command, { cwd: a.cwd, shell: a.shell, hardMs: a.max_runtime_ms || 3600000, interactive: true });
           await rt.waitSession(s, Math.min(Math.max(Number(a.timeout_ms) || 5000, 0), 30000), { quietMs: 400 });
           return ok(rt.statusLine(s) + "\n" + rt.takeUnread(s));
+        }
+        if (await sec.canUseElevatedBroker()) {
+          const r = await ps(`$p = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command','${escapePsString(a.command)}' ${a.cwd ? `-WorkingDirectory '${escapePsString(a.cwd)}'` : ""} -WindowStyle Hidden -PassThru; "PID $($p.Id) (Elevated via Broker: true)"`, 15000, true);
+          return ok(r.trim());
         }
         const m = startManagedProcess(a.command, a.cwd, a.elevated);
         await sleep(Math.min(a.timeout_ms || 5000, 5000));
@@ -320,8 +359,10 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
       const pid = Number(a.pid);
       if (!Number.isSafeInteger(pid) || pid < 1) return err("pid must be a positive integer.");
       if (rt.protectedPid(pid)) return err("Refused: that is MCPilot's own process (server or watchdog).");
+      const gate = requireAdminUnlocked("kill_process");
+      if (gate) return gate;
       const r = process.platform === "win32"
-        ? await ps(`$p = Get-Process -Id ${pid} -ErrorAction Stop; if (@('csrss','wininit','winlogon','lsass','smss','services','System','cloudflared') -contains $p.ProcessName) { throw ('Refused: protected process ' + $p.ProcessName) }; Stop-Process -Id ${pid} -Force`, 0, sec.isAdminEnabled())
+        ? await ps(`$p = Get-Process -Id ${pid} -ErrorAction Stop; if (@('csrss','wininit','winlogon','lsass','smss','services','System','cloudflared','mcpilot-native') -contains $p.ProcessName) { throw ('Refused: protected process ' + $p.ProcessName) }; Stop-Process -Id ${pid} -Force`, 0, sec.isAdminEnabled())
         : (await execFileAsync("kill", ["-9", String(pid)])).stdout;
       return ok(r);
     },
@@ -330,6 +371,8 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
       const port = Number(a.port);
       if (!Number.isInteger(port) || port < 1 || port > 65535) return err("port must be an integer from 1 to 65535.");
       if ([7878, 27878, 20241].includes(port)) return err("Refused: that port belongs to MCPilot or its tunnel.");
+      const gate = requireAdminUnlocked("kill_port");
+      if (gate) return gate;
       const r = await ps(`$owners=Get-NetTCPConnection -LocalPort ${port} -ErrorAction SilentlyContinue|Select-Object -ExpandProperty OwningProcess -Unique; if($owners){$owners|ForEach-Object{Stop-Process -Id $_ -Force -ErrorAction Stop};'Stopped process(es) on port ${port}'}else{'No process is listening on port ${port}.'}`, 0, sec.isAdminEnabled());
       return ok(r);
     },
@@ -453,9 +496,16 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
         return await rt.withLock("desktop", async () => {
           if (action === "launch") {
             if (!a.path) return err("path is required.");
+            if (a.elevated) {
+              const gate = requireAdminUnlocked("app_control (elevated)");
+              if (gate) return gate;
+            }
             const target = path.resolve(a.path);
-            const elev = ((a.elevated || sec.isAdminEnabled()) && !(await sec.checkIsAdminProcess())) ? "-Verb RunAs" : "";
-            const r = await ps(`Start-Process -FilePath '${escapePsString(target)}' ${elev} -PassThru | Select-Object Id,ProcessName | Format-List`, 0, false);
+            const wantElev = a.elevated || sec.isAdminEnabled();
+            const isProcAdm = await sec.checkIsAdminProcess();
+            const useBroker = wantElev && !isProcAdm && (await sec.canUseElevatedBroker());
+            const elev = (wantElev && !isProcAdm && !useBroker) ? "-Verb RunAs" : "";
+            const r = await ps(`Start-Process -FilePath '${escapePsString(target)}' ${elev} -PassThru | Select-Object Id,ProcessName | Format-List`, 0, useBroker);
             return ok(`Launched: ${target}\n${r}`);
           }
           if (["focus", "close"].includes(action)) {
@@ -577,15 +627,15 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
     },
 
     registry_get: async a => { try { if (!a.path) return err("path is required."); const r = await ps(`Get-ItemProperty -LiteralPath '${escapePsString(a.path)}' -ErrorAction SilentlyContinue | Select-Object * -ExcludeProperty PS* | Format-List | Out-String`); return ok(r || "Key not found or empty"); } catch (e) { return err(e.message); } },
-    registry_set: async a => { try { const type = String(a.type || "String"); if (!a.path || !a.name || a.value === undefined || !["String", "ExpandString", "Binary", "DWord", "MultiString", "QWord"].includes(type)) return err("path, name, value, and a supported registry type are required."); const p = escapePsString(a.path), n = escapePsString(a.name), v = escapePsString(a.value); const r = await ps(`New-Item -Path '${p}' -Force | Out-Null; New-ItemProperty -LiteralPath '${p}' -Name '${n}' -Value '${v}' -PropertyType ${type} -Force | Out-Null; 'Registry value saved.'`, 0, sec.isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
-    registry_delete: async a => { try { if (!a.path || !a.name) return err("path and name are required."); const r = await ps(`Remove-ItemProperty -LiteralPath '${escapePsString(a.path)}' -Name '${escapePsString(a.name)}' -ErrorAction Stop; 'Registry value deleted.'`, 0, sec.isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
+    registry_set: async a => { try { const type = String(a.type || "String"); if (!a.path || !a.name || a.value === undefined || !["String", "ExpandString", "Binary", "DWord", "MultiString", "QWord"].includes(type)) return err("path, name, value, and a supported registry type are required."); const gate = requireAdminUnlocked("registry_set"); if (gate) return gate; const p = escapePsString(a.path), n = escapePsString(a.name), v = escapePsString(a.value); const r = await ps(`New-Item -Path '${p}' -Force | Out-Null; New-ItemProperty -LiteralPath '${p}' -Name '${n}' -Value '${v}' -PropertyType ${type} -Force | Out-Null; 'Registry value saved.'`, 0, true); return ok(r); } catch (e) { return err(e.message); } },
+    registry_delete: async a => { try { if (!a.path || !a.name) return err("path and name are required."); const gate = requireAdminUnlocked("registry_delete"); if (gate) return gate; const r = await ps(`Remove-ItemProperty -LiteralPath '${escapePsString(a.path)}' -Name '${escapePsString(a.name)}' -ErrorAction Stop; 'Registry value deleted.'`, 0, true); return ok(r); } catch (e) { return err(e.message); } },
     service_list: async a => { try { const name = a.name ? `-Name '${escapePsString(a.name)}'` : ""; const r = await ps(`Get-Service ${name} | Select-Object Name,DisplayName,Status,StartType | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-    service_start: async a => { try { if (!a.name) return err("name is required."); const r = await ps(`Start-Service -Name '${escapePsString(a.name)}' -PassThru | Select-Object Name,Status | Format-List`, 0, sec.isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
-    service_stop: async a => { try { if (!a.name) return err("name is required."); const r = await ps(`Stop-Service -Name '${escapePsString(a.name)}' -PassThru -Force | Select-Object Name,Status | Format-List`, 0, sec.isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
+    service_start: async a => { try { if (!a.name) return err("name is required."); const gate = requireAdminUnlocked("service_start"); if (gate) return gate; const r = await ps(`Start-Service -Name '${escapePsString(a.name)}' -PassThru | Select-Object Name,Status | Format-List`, 0, true); return ok(r); } catch (e) { return err(e.message); } },
+    service_stop: async a => { try { if (!a.name) return err("name is required."); const gate = requireAdminUnlocked("service_stop"); if (gate) return gate; const r = await ps(`Stop-Service -Name '${escapePsString(a.name)}' -PassThru -Force | Select-Object Name,Status | Format-List`, 0, true); return ok(r); } catch (e) { return err(e.message); } },
     env_get: async a => { try { const scope = String(a.scope || "User"); if (!["Process", "User", "Machine"].includes(scope)) return err("scope must be Process, User, or Machine."); if (a.name) { const r = await ps(`[Environment]::GetEnvironmentVariable('${escapePsString(a.name)}','${scope}')`); return ok(`${a.name}=${r || "(not set)"}`); } const r = await ps(`[Environment]::GetEnvironmentVariables('${scope}') | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-    env_set: async a => { try { const scope = String(a.scope || "User"); if (!a.name || !["Process", "User", "Machine"].includes(scope)) return err("name is required and scope must be Process, User, or Machine."); const r = await ps(`[Environment]::SetEnvironmentVariable('${escapePsString(a.name)}','${escapePsString(a.value)}','${scope}'); 'Environment variable saved.'`, 0, sec.isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
+    env_set: async a => { try { const scope = String(a.scope || "User"); if (!a.name || !["Process", "User", "Machine"].includes(scope)) return err("name is required and scope must be Process, User, or Machine."); const gate = requireAdminUnlocked("env_set"); if (gate) return gate; const r = await ps(`[Environment]::SetEnvironmentVariable('${escapePsString(a.name)}','${escapePsString(a.value)}','${scope}'); 'Environment variable saved.'`, 0, true); return ok(r); } catch (e) { return err(e.message); } },
     scheduled_task_list: async a => { try { const name = a.task_name ? `-TaskName '${escapePsString(a.task_name)}'` : ""; const r = await ps(`Get-ScheduledTask ${name} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-    scheduled_task_create: async a => { try { const trigger = String(a.trigger || "logon").toLowerCase(); const triggerExpression = trigger === "startup" ? "New-ScheduledTaskTrigger -AtStartup" : trigger === "daily" ? "New-ScheduledTaskTrigger -Daily -At 9am" : trigger === "logon" ? "New-ScheduledTaskTrigger -AtLogOn" : ""; if (!a.name || !a.command || !triggerExpression) return err("name and command are required; trigger must be logon, startup, or daily."); const r = await ps(`$a=New-ScheduledTaskAction -Execute '${escapePsString(a.command)}'; $t=${triggerExpression}; Register-ScheduledTask -TaskName '${escapePsString(a.name)}' -Action $a -Trigger $t -Force | Select-Object TaskName,State`, 0, sec.isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
+    scheduled_task_create: async a => { try { const trigger = String(a.trigger || "logon").toLowerCase(); const triggerExpression = trigger === "startup" ? "New-ScheduledTaskTrigger -AtStartup" : trigger === "daily" ? "New-ScheduledTaskTrigger -Daily -At 9am" : trigger === "logon" ? "New-ScheduledTaskTrigger -AtLogOn" : ""; if (!a.name || !a.command || !triggerExpression) return err("name and command are required; trigger must be logon, startup, or daily."); const gate = requireAdminUnlocked("scheduled_task_create"); if (gate) return gate; const r = await ps(`$a=New-ScheduledTaskAction -Execute '${escapePsString(a.command)}'; $t=${triggerExpression}; Register-ScheduledTask -TaskName '${escapePsString(a.name)}' -Action $a -Trigger $t -Force | Select-Object TaskName,State`, 0, true); return ok(r); } catch (e) { return err(e.message); } },
     installed_apps: async () => { try { const r = await ps(`Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName} | Select-Object DisplayName,DisplayVersion,Publisher | Sort-Object DisplayName | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
     battery_info: async () => { try { const r = await ps(`Get-CimInstance -ClassName Win32_Battery | Select-Object EstimatedChargeRemaining,BatteryStatus,EstimatedRunTime | Format-List | Out-String`); return ok(r || "No battery found"); } catch (e) { return err(e.message); } },
     display_info: async () => { try { if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("display_info")); } catch {} } const r = await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {"$($_.DeviceName): $($_.Bounds.Width)x$($_.Bounds.Height) at ($($_.Bounds.X),$($_.Bounds.Y)) Primary=$($_.Primary)"} | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
@@ -594,7 +644,22 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
     bluetooth_list: async () => { try { const r = await ps(`Get-PnpDevice -Class Bluetooth | Select-Object FriendlyName,Status,InstanceId | Format-Table -AutoSize | Out-String`); return ok(r || "No Bluetooth devices found"); } catch (e) { return err(e.message); } },
     taskbar_control: async a => { try { const action = a.action || "show"; if (!["show", "hide"].includes(action)) return err("action must be show or hide."); return await rt.withLock("desktop", async () => { if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("taskbar", { action })); } catch {} } const sw = action === "show" ? 5 : 0; const r = await ps(`if (-not ('MCPilotTaskbar' -as [type])) { Add-Type @"\nusing System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[DllImport("user32.dll",CharSet=CharSet.Auto)]public static extern IntPtr FindWindow(string cls,string wnd);[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);}\n"@ }; $h=[MCPilotTaskbar]::FindWindow("Shell_TrayWnd",$null); if($h -ne [IntPtr]::Zero){[MCPilotTaskbar]::ShowWindow($h,${sw})|Out-Null; "Taskbar ${action}"}else{"Taskbar window handle not found"}`); return ok(r); }); } catch (e) { return err(e.message); } },
     desktop_icons: async () => { try { const r = await ps(`Get-ChildItem ([Environment]::GetFolderPath("Desktop")) | Select-Object Name,LastWriteTime | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-    launch_process: async a => { try { if (!a.command) return err("command is required."); const needRunAs = (a.elevated || sec.isAdminEnabled()) && !(await sec.checkIsAdminProcess()); const elev = needRunAs ? "-Verb RunAs" : ""; const style = ["Hidden", "Normal", "Minimized", "Maximized"].includes(a.window_style) ? a.window_style : "Hidden"; const r = await ps(`Start-Process '${escapePsString(a.command)}' ${a.args ? "-ArgumentList '" + escapePsString(a.args) + "'" : ""} -WindowStyle ${style} ${elev} -PassThru | Select-Object Id | Format-List`, 0, false); return ok(r); } catch (e) { return err(e.message); } },
+    launch_process: async a => {
+      try {
+        if (!a.command) return err("command is required.");
+        if (a.elevated) {
+          const gate = requireAdminUnlocked("launch_process (elevated)");
+          if (gate) return gate;
+        }
+        const wantElev = a.elevated || sec.isAdminEnabled();
+        const isProcAdm = await sec.checkIsAdminProcess();
+        const useBroker = wantElev && !isProcAdm && (await sec.canUseElevatedBroker());
+        const elev = (wantElev && !isProcAdm && !useBroker) ? "-Verb RunAs" : "";
+        const style = ["Hidden", "Normal", "Minimized", "Maximized"].includes(a.window_style) ? a.window_style : "Hidden";
+        const r = await ps(`Start-Process '${escapePsString(a.command)}' ${a.args ? "-ArgumentList '" + escapePsString(a.args) + "'" : ""} -WindowStyle ${style} ${elev} -PassThru | Select-Object Id | Format-List`, 0, useBroker);
+        return ok(r);
+      } catch (e) { return err(e.message); }
+    },
     shell_execute: async a => systemTools.launch_process(a),
     disk_usage: async a => { try { const drive = String(a.path || a.drive || "C")[0]; if (!/^[A-Za-z]$/.test(drive)) return err("path or drive must begin with a valid drive letter."); const r = await ps(`Get-PSDrive -Name '${drive}' | Select-Object @{N='Used_GB';E={[math]::Round($_.Used/1GB,1)}},@{N='Free_GB';E={[math]::Round($_.Free/1GB,1)}},@{N='Total_GB';E={[math]::Round(($_.Used+$_.Free)/1GB,1)}} | Format-List | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
     startup_items: async () => { try { const r = await ps(`Get-CimInstance Win32_StartupCommand | Select-Object Name,Command,Location | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },

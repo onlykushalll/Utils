@@ -533,6 +533,8 @@ function createHttpServerApp({
           const watchdog = await health.getWatchdogStatus();
           const tunnelKnown = !!watchdog.tunnelId;
           const sessionKey = sec.resolveAdminSessionKey(req, suppliedSessionId);
+          const adminSessionState = sec.getAdminSessionStatus(sessionKey);
+          const elevInfo = await sec.checkElevationInfo();
           sendJson(res, 200, {
             status: "ok",
             service: "mcpilot",
@@ -544,13 +546,18 @@ function createHttpServerApp({
             build: rt.BUILD,
             ...(sec.isLoopback(clientIp) ? { stats: rt.stats() } : {}),
             memoryMb: process.memoryUsage().rss / (1024 * 1024),
-            adminModeEnabled: sec.isAdminEnabled(sessionKey),
+            adminModeEnabled: adminSessionState.enabled,
+            adminSessionExpiresInSec: adminSessionState.expiresInSec,
+            adminIdleTimeoutMs: adminSessionState.idleTimeoutMs,
             sessionIsolationType: sec.getAdminSessionKind(sessionKey),
             adminSessionsActive: sec.adminEnabledSessions.size,
             adminPasswordRequired: sec.hasAdminPasswordConfigured(),
             nativeAccelerated: rt.hasNativeHelper(),
             canStopServices: sec.isLoopback(req.socket?.remoteAddress) && sec.isLoopbackHost(req.headers.host),
-            processElevated: await sec.checkIsAdminProcess(),
+            processElevated: elevInfo.elevated,
+            integrityLevel: elevInfo.integrityLevel,
+            brokerElevated: !!(watchdog.reachable && watchdog.elevated),
+            deelevated: process.env.MCPILOT_DEELEVATED === "1",
             watchdog: {
               reachable: watchdog.reachable === true,
               build: watchdog.build || null,

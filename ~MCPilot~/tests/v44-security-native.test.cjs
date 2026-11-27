@@ -471,3 +471,109 @@ test("Adaptive profiles (?profile=dev/web), src/ self-protection & pool observab
   assert.equal(typeof h.stats?.activeLocks, "number");
   assert.equal(typeof h.stats?.nativeAlive, "boolean");
 });
+
+test("Strict Admin Mode gate, banned offensive commands, idle auto-relock & native de-elevation", async () => {
+  // 1. Admin mutation tools and elevated shell flags MUST be blocked while Admin Mode is OFF
+  const blockedCalls = [
+    ["registry_set", { path: "HKCU:\\Software\\MCPilotTest", name: "X", value: "1" }],
+    ["registry_delete", { path: "HKCU:\\Software\\MCPilotTest", name: "X" }],
+    ["service_start", { name: "Spooler" }],
+    ["service_stop", { name: "Spooler" }],
+    ["env_set", { name: "MCPILOT_TEST_VAR", value: "1", scope: "User" }],
+    ["scheduled_task_create", { name: "MCPilotTest", command: "cmd.exe" }],
+    ["kill_port", { port: 64999 }],
+    ["kill_process", { pid: 999999 }],
+    ["execute_command", { command: "Write-Output nope", elevated: true }],
+    ["powershell_run", { command: "Write-Output nope", elevated: true }],
+    ["launch_process", { command: "notepad.exe", elevated: true }]
+  ];
+  for (const [tName, tArgs] of blockedCalls) {
+    const r = await call(tName, tArgs, { "X-AI-Client": "strict-gate-check" });
+    assert.equal(r.isError, true, `${tName} must fail when Admin Mode is OFF`);
+    assert.match(r.text, /ADMIN_MODE_REQUIRED/, `${tName} must prompt Admin Mode unlock`);
+  }
+
+  // 2. Normal non-admin execution remains fast and unblocked when Admin Mode is OFF
+  const normalExec = await call("execute_command", { command: "Write-Output fast-ok" }, { "X-AI-Client": "strict-gate-check" });
+  assert.equal(normalExec.ok, true);
+  assert.equal(normalExec.text.trim(), "fast-ok");
+
+  // 3. Dangerous / offensive shell commands & secret exfiltration attempts are banned by commandPolicy
+  const bannedCmds = [
+    "Set-MpPreference -DisableRealtimeMonitoring $true",
+    "netsh advfirewall set allprofiles state off",
+    "reg save HKLM\\SAM C:\\temp\\sam.hiv",
+    "Get-Content .mcpilot-token",
+    "schtasks /delete /tn MCPilot_Watchdog /f",
+    "Stop-Process -Name cloudflared -Force",
+    "taskkill /IM mcpilot-native.exe /F"
+  ];
+  for (const cmd of bannedCmds) {
+    const r = await call("execute_command", { command: cmd });
+    assert.equal(r.isError, true, `Banned command must be blocked: ${cmd}`);
+    assert.match(r.text, /Refused:/, `Missing Refused prefix on: ${cmd}`);
+  }
+
+  // 4. Native Win32 --run-deelevated launches child cleanly at Medium integrity without Administrators SID
+  const nativeBin = path.join(ROOT, "bin", "mcpilot-native.exe");
+  if (fs.existsSync(nativeBin)) {
+    const markerFile = path.join(TMP, "deelev-out.json");
+    const script = "const cp=require('child_process'),fs=require('fs');fs.writeFileSync(process.argv[2],cp.execFileSync(process.argv[1],['--elevation-info']));";
+    const runOut = await new Promise((resolve, reject) => {
+      const { execFile } = require("child_process");
+      execFile(nativeBin, ["--run-deelevated", process.execPath, "-e", script, nativeBin, markerFile], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
+        if (err) reject(err); else resolve(stdout);
+      });
+    });
+    assert.match(runOut, /__DEELEVATED_PID__:\d+/);
+    const info = JSON.parse(fs.readFileSync(markerFile, "utf8").trim());
+    assert.equal(info.integrityLevel, "medium");
+    assert.equal(info.adminSidEnabled, false);
+    assert.equal(info.elevated, false);
+  }
+
+  // 5. Admin idle timeout automatically locks session back down after inactivity
+  const idlePort = await new Promise((resolve, reject) => {
+    const net = require("net");
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+    s.on("error", reject);
+  });
+  const idleServer = spawn(process.execPath, [path.join(ROOT, "mcpilot.cjs"), "--http", "--port", String(idlePort)], {
+    env: {
+      ...process.env,
+      MCPILOT_TOKEN: KEY,
+      MCPILOT_ADMIN_HASH_FILE: HASH_FILE,
+      MCPILOT_ADMIN_IDLE_MS: "1200",
+      MCPILOT_LOG_DIR: path.join(TMP, "idle-logs")
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  try {
+    const idleBase = "http://127.0.0.1:" + idlePort;
+    for (let i = 0; i < 40; i++) {
+      try { const r = await fetch(idleBase + "/health"); if (r.ok) break; } catch {}
+      await new Promise(r => setTimeout(r, 150));
+    }
+    const callIdle = (tool, args) => fetch(idleBase + "/api/call", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...AUTH, "X-AI-Client": "idle-test" },
+      body: JSON.stringify({ tool, args })
+    }).then(r => r.json());
+
+    const unlocked = await callIdle("toggle_admin_mode", { enable: true, password: ADMIN_PASS });
+    assert.equal(unlocked.ok, true, unlocked.content);
+    const activeStatus = JSON.parse((await callIdle("check_admin_status", {})).content);
+    assert.equal(activeStatus.adminModeEnabled, true);
+    assert.equal(activeStatus.adminIdleTimeoutMs, 1200);
+
+    await new Promise(r => setTimeout(r, 1500));
+    const expiredStatus = JSON.parse((await callIdle("check_admin_status", {})).content);
+    assert.equal(expiredStatus.adminModeEnabled, false);
+    const gatedAgain = await callIdle("kill_port", { port: 64998 });
+    assert.equal(gatedAgain.isError, true);
+    assert.match(gatedAgain.content, /ADMIN_MODE_REQUIRED/);
+  } finally {
+    idleServer.kill();
+  }
+});

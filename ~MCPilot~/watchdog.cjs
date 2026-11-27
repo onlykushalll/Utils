@@ -3,8 +3,9 @@
 
 const http = require("http");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
-const { spawn, spawnSync } = require("child_process");
+const { spawn, spawnSync, execFile } = require("child_process");
 const crypto = require("crypto");
 const https = require("https");
 const dns = require("dns");
@@ -14,6 +15,8 @@ const LOGS_DIR = path.resolve(process.env.MCPILOT_LOG_DIR || path.join(BASE_DIR,
 const LOG_FILE = path.join(LOGS_DIR, "watchdog.log");
 const INCIDENTS_FILE = path.join(LOGS_DIR, "incidents.jsonl");
 const STATE_FILE = path.join(LOGS_DIR, "supervisor.state.json");
+const NATIVE_EXE = process.env.MCPILOT_NATIVE_BIN || path.join(BASE_DIR, "bin", "mcpilot-native.exe");
+const ADMIN_HASH_FILE = process.env.MCPILOT_ADMIN_HASH_FILE || path.join(BASE_DIR, ".mcpilot-admin-hash");
 const PORT = Number(process.env.MCPILOT_PORT) || 7878;
 const STATUS_PORT = Number(process.env.MCPILOT_WATCHDOG_PORT) || 27878;
 const TOKEN_FILE = path.join(BASE_DIR, ".mcpilot-token");
@@ -34,6 +37,7 @@ const TUNNEL_GRACE_MS = Math.max(1000, (Number(process.env.MCPILOT_TUNNEL_GRACE_
 const TUNNEL_UNREADY_MS = Math.max(2000, (Number(process.env.MCPILOT_TUNNEL_UNREADY_S) || 45) * 1000);
 const NET_PROBE_URL = String(process.env.MCPILOT_NET_PROBE_URL || "").trim();
 const CANARY_MS = Math.max(500, Number(process.env.MCPILOT_CANARY_MS) || 60000);
+const DEFAULT_ADMIN_IDLE_MS = 15 * 60 * 1000;
 let cfProtocol = INITIAL_PROTOCOL;
 
 let token = "";
@@ -108,6 +112,158 @@ function killPidTree(pid) {
 
 const WATCHDOG_BUILD = "4.4.0";
 const wdAuthFail = { count: 0, lockUntil: 0 };
+
+function detectWatchdogElevation() {
+  if (process.platform !== "win32") {
+    return { elevated: typeof process.geteuid === "function" && process.geteuid() === 0, integrityLevel: "unix", adminSidEnabled: false };
+  }
+  if (fs.existsSync(NATIVE_EXE)) {
+    try {
+      const r = spawnSync(NATIVE_EXE, ["--elevation-info"], { windowsHide: true, encoding: "utf8", timeout: 3000 });
+      if (!r.error && r.stdout) {
+        const info = JSON.parse(String(r.stdout).trim());
+        if (info && typeof info.elevated === "boolean") return info;
+      }
+    } catch {}
+  }
+  try {
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"], { windowsHide: true, encoding: "utf8", timeout: 5000 });
+    const elev = String(r.stdout || "").toLowerCase().includes("true");
+    return { elevated: elev, integrityLevel: elev ? "high" : "medium", adminSidEnabled: elev };
+  } catch {
+    return { elevated: false, integrityLevel: "unknown", adminSidEnabled: false };
+  }
+}
+
+const WATCHDOG_ELEVATION = detectWatchdogElevation();
+const WATCHDOG_ELEVATED = !!WATCHDOG_ELEVATION.elevated;
+const USE_DEELEVATED = process.platform === "win32" && fs.existsSync(NATIVE_EXE) && (WATCHDOG_ELEVATED || process.env.MCPILOT_FORCE_DEELEVATE === "1");
+
+function loadBrokerAdminHashConfig() {
+  if (process.env.MCPILOT_ADMIN_PASSWORD_HASH) {
+    try {
+      const parsed = JSON.parse(process.env.MCPILOT_ADMIN_PASSWORD_HASH);
+      if (parsed && parsed.salt && parsed.hash) return parsed;
+    } catch {}
+  }
+  if (process.env.MCPILOT_ADMIN_PASSWORD) {
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = crypto.scryptSync(String(process.env.MCPILOT_ADMIN_PASSWORD), Buffer.from(salt, "hex"), 64).toString("hex");
+    return { algorithm: "scrypt", salt, hash };
+  }
+  try {
+    if (fs.existsSync(ADMIN_HASH_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_HASH_FILE, "utf8"));
+      if (parsed && typeof parsed.salt === "string" && typeof parsed.hash === "string") return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function hasBrokerAdminPasswordConfigured() {
+  return !!loadBrokerAdminHashConfig();
+}
+
+function verifyBrokerAdminPassword(candidate) {
+  const cfg = loadBrokerAdminHashConfig();
+  if (!cfg) return true;
+  if (typeof candidate !== "string" || !candidate || candidate.length > 512) return false;
+  try {
+    const expected = Buffer.from(cfg.hash, "hex");
+    const actual = crypto.scryptSync(candidate, Buffer.from(cfg.salt, "hex"), expected.length);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch { return false; }
+}
+
+const brokerPassLockout = { globalCount: 0, globalLockUntil: 0, globalStrikes: 0, byIp: new Map() };
+function checkBrokerPassLockout(ip) {
+  const now = Date.now();
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  if (brokerPassLockout.globalLockUntil > now) return { locked: true, retryAfterSec: Math.ceil((brokerPassLockout.globalLockUntil - now) / 1000) };
+  const rec = brokerPassLockout.byIp.get(key);
+  if (rec && rec.lockUntil > now) return { locked: true, retryAfterSec: Math.ceil((rec.lockUntil - now) / 1000) };
+  return { locked: false, retryAfterSec: 0 };
+}
+function registerBrokerPassFailure(ip) {
+  const now = Date.now();
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  brokerPassLockout.globalCount += 1;
+  if (brokerPassLockout.globalCount >= 5) {
+    brokerPassLockout.globalStrikes += 1;
+    brokerPassLockout.globalLockUntil = now + Math.min(60, 15 * brokerPassLockout.globalStrikes) * 60000;
+    brokerPassLockout.globalCount = 0;
+  }
+  const rec = brokerPassLockout.byIp.get(key) || { count: 0, lockUntil: 0, strikes: 0 };
+  rec.count += 1;
+  if (rec.count >= 5) {
+    rec.strikes += 1;
+    rec.lockUntil = now + Math.min(60, 15 * rec.strikes) * 60000;
+    rec.count = 0;
+  }
+  brokerPassLockout.byIp.set(key, rec);
+}
+function registerBrokerPassSuccess(ip) {
+  const key = String(ip || "127.0.0.1").replace(/^::ffff:/, "");
+  brokerPassLockout.globalCount = 0;
+  brokerPassLockout.globalLockUntil = 0;
+  brokerPassLockout.globalStrikes = 0;
+  brokerPassLockout.byIp.delete(key);
+}
+
+const adminBrokerLeases = new Map();
+function pruneBrokerLeases() {
+  const now = Date.now();
+  for (const [tok, lease] of adminBrokerLeases) {
+    if (!lease || now >= lease.expiresAt) adminBrokerLeases.delete(tok);
+  }
+}
+setInterval(pruneBrokerLeases, 30000).unref();
+
+function readApiBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on("data", c => {
+      if (done) return;
+      size += c.length;
+      if (size > maxBytes) { done = true; req.resume(); return reject(new Error("Request body too large.")); }
+      chunks.push(c);
+    });
+    req.on("end", () => { if (!done) resolve(Buffer.concat(chunks).toString("utf8")); });
+    req.on("error", err => { if (!done) reject(err); });
+  });
+}
+
+function runBrokerPs(command, timeoutMs = 120000) {
+  const effectiveTimeout = Math.min(600000, Math.max(1000, Number(timeoutMs) || 120000));
+  const tmpFile = path.join(os.tmpdir(), `mcpilot-broker-${Date.now()}-${Math.random().toString(36).slice(2)}.ps1`);
+  const prelude = "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Console]::OutputEncoding\n";
+  try {
+    fs.writeFileSync(tmpFile, "\uFEFF" + prelude + String(command || ""), { encoding: "utf8" });
+  } catch (e) {
+    return Promise.resolve({ ok: false, stdout: "", stderr: e.message, code: 1 });
+  }
+  return new Promise(resolve => {
+    let timedOut = false;
+    const cp = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpFile], { windowsHide: true, maxBuffer: 100 * 1024 * 1024, timeout: 0 }, (err, stdout, stderr) => {
+      clearTimeout(timer);
+      try { fs.unlinkSync(tmpFile); } catch {}
+      if (err && timedOut) return resolve({ ok: false, stdout: "", stderr: `[Broker PowerShell timed out after ${Math.round(effectiveTimeout / 1000)}s]`, code: 124 });
+      if (err) return resolve({ ok: false, stdout: stdout || "", stderr: [stderr && stderr.trim(), err.message].filter(Boolean).join("\n"), code: typeof err.code === "number" ? err.code : 1 });
+      resolve({ ok: true, stdout: stdout || "", stderr: stderr || "", code: 0 });
+    });
+    const timer = setTimeout(() => { timedOut = true; killPidTree(cp.pid); }, effectiveTimeout);
+  });
+}
+
+function stopManagedChild(child) {
+  if (!child) return;
+  try { if (child.exitCode === null) child.kill("SIGKILL"); } catch {}
+  if (child.pid) killPidTree(child.pid);
+  if (child.__realPid) killPidTree(child.__realPid);
+}
+
 function isLoopbackHostHeader(hostHeader) {
   try {
     const h = new URL("http://" + String(hostHeader || "")).hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -131,13 +287,13 @@ let tunnelId = null;
 let tunnelEnabled = false;
 
 function currentServerPid() {
-  if (serverChild && serverChild.exitCode === null) return serverChild.pid || null;
+  if (serverChild && serverChild.exitCode === null) return serverChild.__realPid || serverChild.pid || null;
   if (adoptedServerPid && isPidAlive(adoptedServerPid)) return adoptedServerPid;
   adoptedServerPid = null;
   return null;
 }
 function currentTunnelPid() {
-  if (tunnelChild && tunnelChild.exitCode === null) return tunnelChild.pid || null;
+  if (tunnelChild && tunnelChild.exitCode === null) return tunnelChild.__realPid || tunnelChild.pid || null;
   if (adoptedTunnelPid && isPidAlive(adoptedTunnelPid)) return adoptedTunnelPid;
   adoptedTunnelPid = null;
   return null;
@@ -353,7 +509,7 @@ function killTunnelChild(reason) {
   const child = tunnelChild;
   if (child && child.exitCode === null) {
     try { child.kill(); } catch {}
-    setTimeout(() => { try { if (child.exitCode === null) { child.kill("SIGKILL"); killPidTree(child.pid); } } catch {} }, 4000).unref();
+    setTimeout(() => { try { if (child.exitCode === null) stopManagedChild(child); } catch {} }, 4000).unref();
   } else if (adoptedTunnelPid) {
     killPidTree(adoptedTunnelPid);
     adoptedTunnelPid = null;
@@ -469,6 +625,42 @@ async function superviseTunnel() {
   }
 }
 
+function spawnManagedExe(exePath, args, opts = {}) {
+  if (!USE_DEELEVATED) {
+    return spawn(exePath, args, {
+      cwd: opts.cwd || BASE_DIR,
+      env: opts.env || process.env,
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true
+    });
+  }
+  const child = spawn(NATIVE_EXE, ["--run-deelevated", exePath, ...args], {
+    cwd: opts.cwd || BASE_DIR,
+    env: opts.env || process.env,
+    detached: false,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true
+  });
+  let stdoutBuf = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    if (child.__realPid) return;
+    stdoutBuf += chunk;
+    const m = stdoutBuf.match(/__DEELEVATED_PID__:(\d+)/);
+    if (m) {
+      child.__realPid = Number(m[1]);
+      saveSupervisorState();
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => {
+    const msg = String(chunk || "").trim();
+    if (msg) log("De-elevated wrapper stderr: " + msg);
+  });
+  return child;
+}
+
 function spawnServer() {
   if (currentServerPid()) return;
   if (!fs.existsSync(SERVER_FILE)) return;
@@ -478,12 +670,15 @@ function spawnServer() {
     return;
   }
   recordRestart("server");
-  const child = spawn(process.execPath, [SERVER_FILE, "--http", "--port", String(PORT)], {
+  const child = spawnManagedExe(process.execPath, [SERVER_FILE, "--http", "--port", String(PORT)], {
     cwd: BASE_DIR,
-    env: { ...process.env, MCPILOT_SUPERVISED: "1", MCPILOT_WATCHDOG_PID: String(process.pid) },
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
+    env: {
+      ...process.env,
+      MCPILOT_SUPERVISED: "1",
+      MCPILOT_WATCHDOG_PID: String(process.pid),
+      MCPILOT_DEELEVATED: USE_DEELEVATED ? "1" : "0",
+      MCPILOT_BROKER_ELEVATED: WATCHDOG_ELEVATED ? "1" : "0"
+    }
   });
   serverChild = child;
   saveSupervisorState();
@@ -497,7 +692,7 @@ function spawnServer() {
       if (!restarting) setTimeout(() => supervise(), 500).unref();
     }
   });
-  log(`Started MCPilot child PID ${child.pid || "pending"}.`);
+  log(`Started MCPilot child wrapper=${child.pid || "pending"} (${USE_DEELEVATED ? "de-elevated Medium Integrity" : "inherited token"}).`);
 }
 
 async function spawnTunnel() {
@@ -523,12 +718,9 @@ async function spawnTunnel() {
   try { if (fs.existsSync(CF_LOG) && fs.statSync(CF_LOG).size > 5 * 1024 * 1024) { try { fs.unlinkSync(CF_LOG + ".old"); } catch {} fs.renameSync(CF_LOG, CF_LOG + ".old"); } } catch {}
   resetTunnelTracking();
   tunnelSpawnedAt = Date.now();
-  const child = spawn(CF_EXE, ["tunnel", "--config", CONFIG_FILE, "--protocol", cfProtocol, "--edge-ip-version", "4", "--no-autoupdate", "--loglevel", "info", "--logfile", CF_LOG, "--metrics", CF_METRICS, "run", tunnelId], {
+  const child = spawnManagedExe(CF_EXE, ["tunnel", "--config", CONFIG_FILE, "--protocol", cfProtocol, "--edge-ip-version", "4", "--no-autoupdate", "--loglevel", "info", "--logfile", CF_LOG, "--metrics", CF_METRICS, "run", tunnelId], {
     cwd: process.env.MCPILOT_CF_CWD || BASE_DIR,
-    env: process.env,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
+    env: process.env
   });
   tunnelChild = child;
   saveSupervisorState();
@@ -593,7 +785,7 @@ async function superviseCore() {
         recordIncident("server-restart", { reason: "health checks failed", pid: spid });
         if (serverChild && serverChild.exitCode === null) {
           try { serverChild.kill(); } catch (error) { lastError = `Could not stop the supervised MCPilot child: ${error.message}`; log(lastError); }
-          setTimeout(() => { try { if (serverChild && serverChild.exitCode === null) killPidTree(serverChild.pid); } catch {} }, 3000).unref();
+          setTimeout(() => { try { if (serverChild && serverChild.exitCode === null) stopManagedChild(serverChild); } catch {} }, 3000).unref();
         } else if (adoptedServerPid) {
           killPidTree(adoptedServerPid);
           adoptedServerPid = null;
@@ -637,7 +829,7 @@ async function restartServer() {
       }
       if (!exited) {
         const exitWait = waitForExit(2000);
-        try { child.kill("SIGKILL"); killPidTree(child.pid); } catch {}
+        stopManagedChild(child);
         await exitWait;
       }
       if (!exited) {
@@ -662,16 +854,21 @@ async function restartServer() {
   }
 }
 
-const api = http.createServer((req, res) => {
+const api = http.createServer(async (req, res) => {
   const address = req.socket.remoteAddress;
   if (!isLoopback(address) || req.headers.origin) return send(res, 403, { error: "Loopback requests without a browser origin are required." });
   if (!isLoopbackHostHeader(req.headers.host)) return send(res, 421, { error: "Misdirected host header." });
   const pathname = new URL(req.url, "http://127.0.0.1").pathname;
   if ((pathname === "/" || pathname === "/status") && req.method === "GET") {
+    pruneBrokerLeases();
     const memory = process.memoryUsage();
     return send(res, 200, {
       status: "healthy", service: "mcpilot-watchdog", version: "4.0.0", build: WATCHDOG_BUILD,
       uptimeSeconds: Math.round(process.uptime()), pid: process.pid,
+      elevated: WATCHDOG_ELEVATED,
+      deelevatedChildren: USE_DEELEVATED,
+      activeAdminLeases: adminBrokerLeases.size,
+      tokenFingerprint: crypto.createHash("sha256").update(token).digest("hex").slice(0, 16),
       ramUsageMb: (memory.rss / 1048576).toFixed(2), heapUsedMb: (memory.heapUsed / 1048576).toFixed(2),
       tunnelId, tunnelEnabled, externalTunnelDetected, mcpilotHealthy: lastHealth, healthFailures, lastHealthAt,
       managedPids: { mcpilot: currentServerPid(), tunnel: currentTunnelPid() },
@@ -689,6 +886,80 @@ const api = http.createServer((req, res) => {
       restarts, lastError
     });
   }
+  if (pathname === "/admin/unlock" && req.method === "POST") {
+    if (wdAuthFail.lockUntil > Date.now()) return send(res, 429, { ok: false, error: "Watchdog control locked due to repeated invalid tokens." });
+    if (!equalSecret(bearerToken(req), token)) {
+      if (++wdAuthFail.count >= 5) { wdAuthFail.lockUntil = Date.now() + 15 * 60 * 1000; wdAuthFail.count = 0; }
+      return send(res, 401, { ok: false, error: "Unauthorized." });
+    }
+    wdAuthFail.count = 0;
+    let body = {};
+    try { body = JSON.parse((await readApiBody(req, 32768)) || "{}"); } catch { return send(res, 400, { ok: false, error: "Invalid request JSON." }); }
+    const sessionKey = String(body.sessionKey || "").trim();
+    if (!sessionKey || sessionKey.length > 200) return send(res, 400, { ok: false, error: "Invalid sessionKey." });
+    const callerIp = String(body.clientIp || "127.0.0.1");
+    if (hasBrokerAdminPasswordConfigured()) {
+      const lock = checkBrokerPassLockout(callerIp);
+      if (lock.locked) return send(res, 429, { ok: false, error: `Too many invalid admin password attempts. Try again in ${lock.retryAfterSec}s.` });
+      const pw = typeof body.password === "string" ? body.password : "";
+      if (!pw) return send(res, 403, { ok: false, code: "ADMIN_PASSWORD_REQUIRED", error: "ADMIN_PASSWORD_REQUIRED: Enabling Admin Mode requires the admin unlock password. You MUST ask the user to provide the admin password right now, then retry toggle_admin_mode with { enable: true, password: \"<user-provided-password>\" }. Never guess the password." });
+      if (!verifyBrokerAdminPassword(pw)) {
+        registerBrokerPassFailure(callerIp);
+        log("Rejected broker admin unlock due to invalid password.");
+        return send(res, 403, { ok: false, error: "Admin password invalid. Repeated invalid attempts are rate-limited globally and per IP." });
+      }
+      registerBrokerPassSuccess(callerIp);
+    }
+    pruneBrokerLeases();
+    for (const [k, existing] of adminBrokerLeases) {
+      if (existing.sessionKey === sessionKey) adminBrokerLeases.delete(k);
+    }
+    const idleTimeoutMs = Math.min(86400000, Math.max(1000, Number(body.idleTimeoutMs) || DEFAULT_ADMIN_IDLE_MS));
+    const now = Date.now();
+    const leaseToken = crypto.randomBytes(32).toString("base64url");
+    adminBrokerLeases.set(leaseToken, { sessionKey, idleTimeoutMs, createdAt: now, lastUsedAt: now, expiresAt: now + idleTimeoutMs });
+    return send(res, 200, {
+      ok: true,
+      leaseToken,
+      expiresAt: now + idleTimeoutMs,
+      expiresInSec: Math.ceil(idleTimeoutMs / 1000),
+      idleTimeoutMs,
+      brokerElevated: WATCHDOG_ELEVATED
+    });
+  }
+  if (pathname === "/admin/lock" && req.method === "POST") {
+    if (!equalSecret(bearerToken(req), token)) return send(res, 401, { ok: false, error: "Unauthorized." });
+    let body = {};
+    try { body = JSON.parse((await readApiBody(req, 16384)) || "{}"); } catch {}
+    if (body.leaseToken) adminBrokerLeases.delete(String(body.leaseToken));
+    if (body.sessionKey) {
+      const sk = String(body.sessionKey);
+      for (const [k, existing] of adminBrokerLeases) if (existing.sessionKey === sk) adminBrokerLeases.delete(k);
+    }
+    return send(res, 200, { ok: true, locked: true });
+  }
+  if (pathname === "/admin/ps" && req.method === "POST") {
+    if (!equalSecret(bearerToken(req), token)) return send(res, 401, { ok: false, error: "Unauthorized." });
+    if (!WATCHDOG_ELEVATED) return send(res, 403, { ok: false, code: "BROKER_NOT_ELEVATED", error: "Watchdog broker is not elevated; Configure-Elevation.ps1 must be applied first." });
+    let body = {};
+    try { body = JSON.parse((await readApiBody(req, 1024 * 1024)) || "{}"); } catch { return send(res, 400, { ok: false, error: "Invalid JSON payload." }); }
+    const leaseToken = String(body.leaseToken || "");
+    const sessionKey = String(body.sessionKey || "");
+    const lease = adminBrokerLeases.get(leaseToken);
+    const now = Date.now();
+    if (!lease || lease.sessionKey !== sessionKey || now >= lease.expiresAt) {
+      if (lease && now >= lease.expiresAt) adminBrokerLeases.delete(leaseToken);
+      return send(res, 403, {
+        ok: false,
+        code: "ADMIN_LEASE_EXPIRED",
+        error: "ADMIN_MODE_REQUIRED: Admin session lease is missing or expired due to inactivity. Ask the user for the admin password and call toggle_admin_mode({ enable: true, password: \"<user-provided-password>\" }) first."
+      });
+    }
+    lease.lastUsedAt = now;
+    lease.expiresAt = now + lease.idleTimeoutMs;
+    const result = await runBrokerPs(body.command, body.timeoutMs);
+    return send(res, 200, result);
+  }
   if (pathname === "/restart" && req.method === "POST") {
     if (wdAuthFail.lockUntil > Date.now()) return send(res, 429, { error: "Watchdog control locked due to repeated invalid tokens." });
     if (!equalSecret(bearerToken(req), token)) {
@@ -698,7 +969,6 @@ const api = http.createServer((req, res) => {
     wdAuthFail.count = 0;
     log("Authorized MCPilot child restart requested.");
     send(res, 202, { ok: true, message: "Restart cycle started." });
-    // Let both HTTP hops (MCPilot → watchdog → browser) finish before closing MCPilot.
     setTimeout(restartServer, 400).unref();
     return;
   }
@@ -714,9 +984,9 @@ const api = http.createServer((req, res) => {
     shuttingDown = true;
     send(res, 202, { ok: true, message: "MCPilot services are stopping." });
     setTimeout(() => {
-      if (serverChild?.pid) killPidTree(serverChild.pid);
+      if (serverChild) stopManagedChild(serverChild);
       else if (adoptedServerPid) killPidTree(adoptedServerPid);
-      if (tunnelChild?.pid) killPidTree(tunnelChild.pid);
+      if (tunnelChild) stopManagedChild(tunnelChild);
       else if (adoptedTunnelPid) killPidTree(adoptedTunnelPid);
       serverChild = null;
       tunnelChild = null;
@@ -745,8 +1015,8 @@ api.on("error", error => {
 api.listen(STATUS_PORT, "127.0.0.1", () => log(`MCPilot supervisor listening on 127.0.0.1:${STATUS_PORT}.`));
 const cleanupOnSignal = () => {
   shuttingDown = true;
-  if (serverChild?.pid) try { serverChild.kill(); } catch {}
-  if (tunnelChild?.pid) try { tunnelChild.kill(); } catch {}
+  if (serverChild) stopManagedChild(serverChild);
+  if (tunnelChild) stopManagedChild(tunnelChild);
   saveSupervisorState();
   process.exit(0);
 };
