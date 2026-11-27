@@ -1,0 +1,32 @@
+# Local credentials and runtime state
+.mcpilot-token
+.mcpilot-config.json
+.mcpilot-config.json.*
+.mcpilot-oauth-clients.json
+.mcpilot-oauth-clients.json.*
+.mcpilot-policy.json
+.mcpilot-peer.json
+peer.json
+MCPilot-Shareable/.mcpilot-token
+MCPilot-Shareable/.mcpilot-config.json
+MCPilot-Shareable/.mcpilot-config.json.*
+MCPilot-Shareable/.mcpilot-oauth-clients.json
+MCPilot-Shareable/.mcpilot-oauth-clients.json.*
+MCPilot-Shareable/.mcpilot-policy.json
+MCPilot-Shareable/.mcpilot-peer.json
+MCPilot-Shareable/peer.json
+MCPilot-Shareable/credentials.json
+MCPilot-Shareable/config.yml
+MCPilot-Shareable/cloudflared.exe
+
+# Logs and incomplete transfers
+logs/*
+!logs/.gitkeep
+**/*.mcpilot-*.part
+
+# User-provided transcript and interrupted archive builds
+MCPILOT_COMPLETE_DOSSIER_AND_TRANSCRIPT.txt
+MCPilot-Shareable.*.building
+*.zip
+*.bak*
+.playwright-mcp/

@@ -1,0 +1,628 @@
+"use strict";
+// MCPilot 4.1 runtime helpers. No dependencies.
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn, execFile } = require("child_process");
+const { AsyncLocalStorage } = require("async_hooks");
+const net = require("net");
+const { monitorEventLoopDelay } = require("perf_hooks");
+
+const IS_WIN = process.platform === "win32";
+const als = new AsyncLocalStorage();
+const SSE_KEEPALIVE_MS = Number(process.env.MCPILOT_SSE_KEEPALIVE_MS) || 15000;
+const SSE_SWITCH_MS = Number(process.env.MCPILOT_SSE_SWITCH_MS) || 8000;
+const MAX_RESULT_CHARS = 90000;
+const MAX_BUFFER = 256 * 1024;
+const RETAIN_MS = 15 * 60 * 1000;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+// BOM => Windows PowerShell 5.1 reads the temp script as UTF-8 (without it: ANSI, which corrupts non-ASCII text).
+// try-line => UTF-8 stdout (default is the OEM code page, which turns non-ASCII output into '?').
+const PS_PRELUDE = "\uFEFFtry{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}; $ProgressPreference='SilentlyContinue'\r\n"; // kept for compatibility (4.1)
+const PS_BOM = "\uFEFF";
+function psArgs(file) { return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "try{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}; $ProgressPreference='SilentlyContinue'; & '" + String(file).replace(/'/g, "''") + "'; exit $LASTEXITCODE"]; }
+
+function withContext(ctx, fn) { return als.run(ctx, fn); }
+function getContext() { return als.getStore() || {}; }
+
+function killProcessTree(pid) {
+  if (!pid) return;
+  try {
+    if (IS_WIN) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    else process.kill(-pid, "SIGKILL");
+  } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
+}
+
+// ---- which shell? PowerShell unless the text is clearly cmd syntax ----
+const PS_HINT = /\b(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Out|Invoke|Test|Start|Stop|Add|Import|Export|Format|Measure|Sort|Group|Join|Split|Copy|Move|Rename|Clear|Compare|ConvertTo|ConvertFrom|Resolve|Read|Wait|Enter|Push|Pop)-[A-Za-z]+|\$[A-Za-z_{(]|^\s*&\s|\[[A-Za-z.]+\]::|\|\s*(?:[%?]|(?:select|where|foreach|sort|out-|format-|measure|group)\b)/im;
+const CMD_HINT = /&&|\|\||%[A-Za-z_][A-Za-z0-9_]*%|^\s*(?:dir\s+\/|copy\s+\/|del\s+\/|rd\s+\/|md\s|set\s+[A-Za-z_]+=|cls\b|ver\b|findstr\b|taskkill\b|attrib\b|assoc\b|mklink\b)/im;
+function pickShell(cmd, requested) {
+  const r = String(requested || "auto").toLowerCase();
+  if (r === "cmd" || r === "cmd.exe") return "cmd";
+  if (r === "powershell" || r === "pwsh" || r === "ps") return "powershell";
+  const c = String(cmd || "");
+  if (PS_HINT.test(c)) return "powershell";
+  if (CMD_HINT.test(c)) return "cmd";
+  return "powershell";
+}
+
+// ---- background sessions (kept 15 min after exit so output is never lost) ----
+const sessions = new Map();
+let seq = 0;
+
+function appendOutput(s, text) {
+  if (!text) return;
+  s.total += text.length;
+  s.all += text;
+  s.unread += text;
+  if (s.all.length > MAX_BUFFER) { s.all = s.all.slice(-MAX_BUFFER); s.truncated = true; }
+  if (s.unread.length > MAX_BUFFER) { s.unread = s.unread.slice(-MAX_BUFFER); s.unreadCut = true; }
+}
+
+function startSession(command, opts = {}) {
+  const runningNow = [...sessions.values()].filter(x => !x.exited).length;
+  const maxRunning = Number(getPolicy().maxRunning) || 64;
+  if (runningNow >= maxRunning) throw new Error("Too many running processes (" + runningNow + "/" + maxRunning + "). Use list_sessions and force_terminate to clean up.");
+  const shell = IS_WIN ? pickShell(command, opts.shell) : "bash";
+  const stdio = [opts.interactive ? "pipe" : "ignore", "pipe", "pipe"];
+  const cwd = opts.cwd || undefined;
+  let child, scriptFile = null;
+  if (!IS_WIN) {
+    child = spawn("/bin/bash", ["-lc", command], { cwd, stdio, detached: true });
+  } else if (shell === "cmd") {
+    if (/[\r\n]/.test(command)) {
+      scriptFile = path.join(os.tmpdir(), "mcpilot-cmd-" + Date.now() + "-" + Math.random().toString(36).slice(2) + ".cmd");
+      fs.writeFileSync(scriptFile, "@echo off\r\nchcp 65001>nul\r\n" + String(command).replace(/\r?\n/g, "\r\n") + "\r\n", "utf8");
+      child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", scriptFile], { cwd, stdio, windowsHide: true });
+    } else {
+      child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", '"chcp 65001>nul & ' + command + '"'], { cwd, stdio, windowsHide: true, windowsVerbatimArguments: true });
+    }
+  } else {
+    scriptFile = path.join(os.tmpdir(), "mcpilot-run-" + Date.now() + "-" + Math.random().toString(36).slice(2) + ".ps1");
+    fs.writeFileSync(scriptFile, PS_BOM + command, "utf8");
+    child = spawn("powershell.exe", psArgs(scriptFile), { cwd, stdio, windowsHide: true });
+  }
+  const s = { pid: child.pid || -(++seq), child, command: String(command), shell, startedAt: Date.now(), endedAt: null, exited: false, exitCode: null, signal: null,
+    all: "", unread: "", total: 0, truncated: false, unreadCut: false, waiters: [], timers: [], hardTimedOut: false };
+  const finish = (code, signal) => {
+    if (s.exited) return;
+    s.exited = true; s.exitCode = code; s.signal = signal; s.endedAt = Date.now();
+    s.timers.forEach(clearTimeout);
+    if (scriptFile) { try { fs.unlinkSync(scriptFile); } catch {} }
+    const t = setTimeout(() => sessions.delete(s.pid), RETAIN_MS); if (t.unref) t.unref();
+    s.waiters.splice(0).forEach(fn => fn());
+  };
+  if (child.stdout) { child.stdout.setEncoding("utf8"); child.stdout.on("data", t => appendOutput(s, t)); }
+  if (child.stderr) { child.stderr.setEncoding("utf8"); child.stderr.on("data", t => appendOutput(s, "[stderr] " + t)); }
+  child.on("error", e => { appendOutput(s, "[spawn error] " + e.message + "\n"); finish(null, null); });
+  child.on("exit", (code, signal) => { s.exitCode = code; s.signal = signal; const t = setTimeout(() => finish(code, signal), 1500); if (t.unref) t.unref(); s.timers.push(t); });
+  child.on("close", (code, signal) => finish(code, signal));
+  if (opts.hardMs) {
+    const t = setTimeout(() => { s.hardTimedOut = true; appendOutput(s, "\n[MCPilot: hard time limit " + Math.round(opts.hardMs / 1000) + "s reached - process tree killed]\n"); killProcessTree(s.pid); }, opts.hardMs);
+    if (t.unref) t.unref();
+    s.timers.push(t);
+  }
+  sessions.set(s.pid, s);
+  return s;
+}
+
+// Resolves "exit" | "quiet" | "timeout". quietMs > 0 returns early once output has arrived and then stopped for quietMs.
+function waitSession(s, maxMs, opts = {}) {
+  const quietMs = opts.quietMs || 0;
+  return new Promise(resolve => {
+    if (s.exited) return resolve("exit");
+    if (!(maxMs > 0)) return resolve("timeout");
+    let last = s.total, lastChange = Date.now(), done = false, iv = null, to = null;
+    const end = reason => {
+      if (done) return;
+      done = true; clearInterval(iv); clearTimeout(to);
+      const i = s.waiters.indexOf(onExit); if (i >= 0) s.waiters.splice(i, 1);
+      resolve(reason);
+    };
+    const onExit = () => end("exit");
+    s.waiters.push(onExit);
+    to = setTimeout(() => end("timeout"), maxMs);
+    iv = setInterval(() => {
+      if (s.total !== last) { last = s.total; lastChange = Date.now(); }
+      else if (quietMs && s.total > 0 && Date.now() - lastChange >= quietMs) end("quiet");
+    }, 40);
+  });
+}
+
+function takeUnread(s) {
+  const t = (s.unreadCut ? "[earlier output omitted]\n" : "") + s.unread;
+  s.unread = ""; s.unreadCut = false;
+  return t;
+}
+function getSession(pid) { return sessions.get(Number(pid)); }
+function noSuchPid(pid) { return "No such PID " + pid + ". Sessions stay readable for 15 min after they exit; call list_sessions to see what exists."; }
+function statusLine(s) {
+  const secs = Math.round(((s.endedAt || Date.now()) - s.startedAt) / 1000);
+  if (!s.exited) return "[PID " + s.pid + " running " + secs + "s]";
+  return "[PID " + s.pid + " finished: " + (s.exitCode === null ? "signal " + s.signal : "exit code " + s.exitCode) + " after " + secs + "s]";
+}
+async function readText(s, a = {}) {
+  const wait = clamp(Number(a.timeout_ms) || 5000, 0, 30000);
+  if (!s.exited && wait > 0) await waitSession(s, s.unread ? Math.min(wait, 300) : wait, { quietMs: s.unread ? 150 : 300 });
+  let text;
+  if (a.full === true) { text = (s.truncated ? "[earlier output omitted]\n" : "") + s.all; s.unread = ""; s.unreadCut = false; }
+  else text = takeUnread(s);
+  return statusLine(s) + "\n" + text;
+}
+async function interact(s, a = {}) {
+  if (s.exited) return statusLine(s) + "\n(process already exited; nothing was sent)";
+  if (!s.child.stdin || s.child.stdin.destroyed) return statusLine(s) + "\n(stdin is not available for this session)";
+  s.child.stdin.write(String(a.input) + "\n");
+  return readText(s, { timeout_ms: a.timeout_ms || 3000 });
+}
+function killSession(pid) { const s = getSession(pid); if (!s) return false; if (!s.exited) killProcessTree(s.pid); return true; }
+function listSessions() {
+  return [...sessions.values()].map(s => "PID " + s.pid + " " + (s.exited ? "finished(" + (s.exitCode === null ? s.signal : s.exitCode) + ")" : "running") + " " + Math.round(((s.endedAt || Date.now()) - s.startedAt) / 1000) + "s [" + s.shell + "] " + JSON.stringify(s.command.replace(/\s+/g, " ").slice(0, 60)));
+}
+
+// Run a command and return when it exits OR after softMs (then it keeps running as a session the caller can poll).
+async function runCommand(command, opts = {}) {
+  const sse = !!getContext().sse;
+  const softMs = clamp(Number(opts.softMs) || (sse ? 150000 : 55000), 1000, sse ? 240000 : 85000);
+  const hardMs = clamp(Number(opts.hardMs) || 600000, 1000, 3600000);
+  const s = startSession(command, { cwd: opts.cwd, shell: opts.shell, hardMs });
+  await waitSession(s, softMs);
+  const out = takeUnread(s);
+  const nl = out && !out.endsWith("\n") ? "\n" : "";
+  if (!s.exited) return { done: false, isError: false, text: out + nl + "[Still running after " + Math.round(softMs / 1000) + "s - PID " + s.pid + ". Call read_process_output {pid:" + s.pid + "} for more output or force_terminate {pid:" + s.pid + "} to stop it. Output stays readable for 15 min after it exits.]" };
+  sessions.delete(s.pid);
+  const failed = s.exitCode !== 0;
+  return { done: true, isError: failed || s.hardTimedOut, text: out + (failed ? nl + "[exit code " + (s.exitCode === null ? "signal " + s.signal : s.exitCode) + "]" : "") };
+}
+
+function raceTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => resolve({ done: false }), ms);
+    promise.then(v => { clearTimeout(t); resolve({ done: true, value: v }); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+
+// ---- EOL-safe text edits (Windows files are CRLF/mixed; models send LF) ----
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const anchorRe = needle => new RegExp(esc(String(needle).replace(/\r\n/g, "\n")).replace(/\n/g, "\\r?\\n"), "g");
+function dominantEol(t) { const crlf = (t.match(/\r\n/g) || []).length; const lf = (t.match(/\n/g) || []).length - crlf; return crlf > lf ? "\r\n" : "\n"; }
+function notFoundHint(body, oldStr) {
+  const norm = String(oldStr).replace(/\r\n/g, "\n");
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const needleLines = norm.split("\n").map(l => l.trim()).filter(Boolean);
+  const first = needleLines[0];
+  if (!first) return "old_string is empty.";
+  const idx = body.indexOf(first);
+  if (idx >= 0) {
+    const line = body.slice(0, idx).split("\n").length;
+    return "old_string not found as a whole. Its first non-blank line matches near line " + line + ", so indentation, trailing spaces, or a later line differs. Re-read lines " + Math.max(1, line - 1) + "-" + (line + norm.split("\n").length + 1) + " and copy verbatim.";
+  }
+  const fuzzyIdx = lines.findIndex(l => l.trim() === first);
+  if (fuzzyIdx >= 0) {
+    const sample = lines.slice(Math.max(0, fuzzyIdx - 1), fuzzyIdx + 3).map((l, i) => (Math.max(1, fuzzyIdx) + i) + ": " + l).join("\n");
+    return "old_string not found exactly; closest trimmed match near line " + (fuzzyIdx + 1) + ":\n" + sample;
+  }
+  return "old_string not found (even its first non-blank line is absent). Re-read the file or search_files first.";
+}
+function diffPreview(before, after, maxLines = 18) {
+  const a = before.replace(/\r\n/g, "\n").split("\n");
+  const b = after.replace(/\r\n/g, "\n").split("\n");
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1, endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) { endA--; endB--; }
+  const out = [`@@ lines ${start + 1}..${Math.max(start + 1, endA + 1)} @@`];
+  for (let i = start; i <= endA && out.length < maxLines; i++) out.push("- " + a[i].slice(0, 200));
+  for (let j = start; j <= endB && out.length < maxLines; j++) out.push("+ " + b[j].slice(0, 200));
+  if (out.length >= maxLines) out.push("... (diff truncated)");
+  return out.join("\n");
+}
+// expected: undefined => exactly 1 match required; number => exactly that many; "first" => replace first match only
+function editText(text, oldStr, newStr, expected) {
+  const bom = text.charCodeAt(0) === 0xFEFF;
+  const body = bom ? text.slice(1) : text;
+  if (!oldStr) return { ok: false, count: 0, error: "old_string is empty." };
+  const re = anchorRe(oldStr);
+  const found = [...body.matchAll(re)];
+  if (!found.length) return { ok: false, count: 0, error: notFoundHint(body, oldStr) };
+  if (expected !== "first") {
+    const want = Number(expected) || 1;
+    if (found.length !== want) return { ok: false, count: found.length, error: "Expected " + want + " match(es) but found " + found.length + ". Add surrounding context to old_string or pass expected_replacements." };
+  }
+  const eol = dominantEol(body);
+  const repl = String(newStr).replace(/\r\n/g, "\n");
+  let n = 0;
+  const out = body.replace(re, m => (expected === "first" && n++ > 0) ? m : repl.replace(/\n/g, m.includes("\r\n") ? "\r\n" : eol));
+  return { ok: true, count: expected === "first" ? 1 : found.length, text: (bom ? "\uFEFF" : "") + out, diff: diffPreview(body, out) };
+}
+function editFile(file, oldStr, newStr, expected) {
+  const r = editText(fs.readFileSync(file, "utf8"), oldStr, newStr, expected);
+  if (r.ok) { snapshot(file, "edit"); fs.writeFileSync(file, r.text, "utf8"); }
+  return r;
+}
+
+function readFileCapped(p, { maxBytes = 60000, offset = 0 } = {}) {
+  const st = fs.statSync(p);
+  if (st.isDirectory()) return { ok: false, error: "Is a directory" };
+  const fd = fs.openSync(p, "r");
+  try {
+    const len = Math.min(maxBytes, Math.max(0, st.size - offset));
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, offset);
+    if (buf.includes(0)) return { ok: false, error: "Binary file (" + st.size + " bytes). Use read_file_binary_chunk or get_file_hash." };
+    let text = buf.toString("utf8");
+    if (offset === 0 && text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    return { ok: true, text, size: st.size, truncated: offset + len < st.size, nextOffset: offset + len };
+  } finally { fs.closeSync(fd); }
+}
+
+function capResult(result) {
+  try {
+    if (!result || !Array.isArray(result.content)) return result;
+    const cap = Number(getContext().maxResultChars) || Number(getPolicy().maxResultChars) || MAX_RESULT_CHARS;
+    if (!(cap > 0)) return result;
+    let total = 0;
+    const content = result.content.map(c => {
+      if (!c || c.type !== "text" || typeof c.text !== "string") return c;
+      const room = Math.max(0, cap - total);
+      if (c.text.length <= room) { total += c.text.length; return c; }
+      total = cap;
+      return { ...c, text: c.text.slice(0, room) + "\n[MCPilot: output cut at " + cap + " characters. Pass max_chars / offset or update .mcpilot-policy.json maxResultChars.]" };
+    });
+    return { ...result, content };
+  } catch { return result; }
+}
+
+function pickTool(tools, ...names) {
+  for (const n of names) if (typeof n === "string" && has(tools, n) && typeof tools[n] === "function") return tools[n];
+  return null;
+}
+
+// c-ares (dns.resolve*) fails with ECONNREFUSED on some Windows setups; retry through public resolvers.
+function dnsWithFallback(dns) {
+  const out = {};
+  for (const n of ["resolve4", "resolve6", "resolveMx", "resolveTxt", "resolveCname", "resolveNs", "resolve"]) {
+    out[n] = async (...args) => {
+      try { return await dns.promises[n](...args); }
+      catch (e) {
+        if (!["ECONNREFUSED", "ETIMEOUT", "ESERVFAIL", "ECONNRESET", "EAI_AGAIN"].includes(e.code)) throw e;
+        const r = new dns.promises.Resolver();
+        r.setServers(["1.1.1.1", "8.8.8.8"]);
+        return await r[n](...args);
+      }
+    };
+  }
+  return out;
+}
+
+// Warm pooled PowerShell worker for fast (~15-60ms) repeated internal commands without cold CLR startup.
+const PS_BOOT = [
+  "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)",
+  "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+  "$ProgressPreference = 'SilentlyContinue'",
+  "while ($null -ne ($line = [Console]::In.ReadLine())) {",
+  "  $sep = $line.IndexOf(':'); if ($sep -lt 1) { continue }",
+  "  $rid = $line.Substring(0, $sep); $b64 = $line.Substring($sep + 1)",
+  "  $global:LASTEXITCODE = 0; $Error.Clear(); $errText = ''; $outText = ''; $okFlag = $true",
+  "  try {",
+  "    $code = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))",
+  "    $sb = [scriptblock]::Create($code)",
+  "    $res = & $sb *>&1",
+  "    $sbErr = [System.Text.StringBuilder]::new()",
+  "    $objs = [System.Collections.ArrayList]::new()",
+  "    foreach ($item in @($res)) {",
+  "      if ($item -is [System.Management.Automation.ErrorRecord]) { [void]$sbErr.AppendLine($item.ToString()) }",
+  "      elseif ($null -ne $item) { [void]$objs.Add($item) }",
+  "    }",
+  "    if ($objs.Count -gt 0) { $outText = ($objs | Out-String -Width 4096) }",
+  "    $errText = $sbErr.ToString().Trim()",
+  "    if ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $okFlag = $false }",
+  "    if ($errText -and -not $outText.Trim()) { $okFlag = $false }",
+  "  } catch { $okFlag = $false; $errText = $_.Exception.Message }",
+  "  $payload = ([PSCustomObject]@{ ok = $okFlag; out = $outText; err = $errText; code = [int]$global:LASTEXITCODE } | ConvertTo-Json -Compress)",
+  "  [Console]::Out.WriteLine('__MCPILOT_RES__' + $rid + ':' + $payload)",
+  "  [Console]::Out.Flush()",
+  "}"
+].join("\n");
+
+let _psPool = null;
+const _psQueue = [];
+let _psActive = null;
+let _psReqSeq = 0;
+
+function resetPsPool() {
+  if (_psPool) {
+    const p = _psPool;
+    _psPool = null;
+    try { p.stdin.destroy(); } catch {}
+    if (p.pid) killProcessTree(p.pid);
+  }
+}
+process.once("exit", resetPsPool);
+
+function ensurePsPool() {
+  if (_psPool && _psPool.exitCode === null && !_psPool.killed) return _psPool;
+  const bootB64 = Buffer.from(PS_BOOT, "utf16le").toString("base64");
+  const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", bootB64], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+  let buf = "";
+  let noise = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", d => { if (_psActive) _psActive.rawErr += d; });
+  child.stdout.on("data", chunk => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).replace(/\r$/, "");
+      buf = buf.slice(idx + 1);
+      if (_psActive && line.startsWith("__MCPILOT_RES__" + _psActive.id + ":")) {
+        const rawJson = line.slice(("__MCPILOT_RES__" + _psActive.id + ":").length);
+        const cur = _psActive;
+        _psActive = null;
+        clearTimeout(cur.timer);
+        try {
+          const parsed = JSON.parse(rawJson);
+          const stdout = (noise ? noise + "\n" : "") + (parsed.out || "");
+          noise = "";
+          if (!parsed.ok) {
+            const msg = parsed.err || stdout.trim() || ("PowerShell exit code " + parsed.code);
+            cur.resolve({ stdout, stderr: parsed.err || "", error: Object.assign(new Error(msg), { code: parsed.code || 1 }) });
+          } else {
+            cur.resolve({ stdout, stderr: parsed.err || "", error: null });
+          }
+        } catch (e) {
+          noise = "";
+          cur.resolve({ stdout: "", stderr: "", error: e });
+        }
+        drainPsPool();
+      } else if (line) {
+        noise += (noise ? "\n" : "") + line;
+      }
+    }
+  });
+  child.on("exit", () => {
+    if (_psPool === child) _psPool = null;
+    if (_psActive) {
+      const cur = _psActive;
+      _psActive = null;
+      clearTimeout(cur.timer);
+      cur.resolve({ stdout: "", stderr: cur.rawErr || "", error: new Error("Warm PowerShell worker exited unexpectedly.") });
+    }
+    drainPsPool();
+  });
+  child.stdin.on("error", () => {});
+  _psPool = child;
+  _psPool._uses = 0;
+  return child;
+}
+
+function drainPsPool() {
+  if (_psActive || !_psQueue.length) return;
+  const item = _psQueue.shift();
+  const child = ensurePsPool();
+  if (_psPool._uses++ >= 500) {
+    resetPsPool();
+    drainPsPoolWith(ensurePsPool(), item);
+    return;
+  }
+  drainPsPoolWith(child, item);
+}
+
+function drainPsPoolWith(child, item) {
+  _psActive = item;
+  item.rawErr = "";
+  item.timer = setTimeout(() => {
+    if (_psActive === item) {
+      _psActive = null;
+      resetPsPool();
+      item.resolve({ stdout: "[Execution timed out after " + item.timeoutMs / 1000 + "s]", stderr: "", error: new Error("Timed out") });
+      drainPsPool();
+    }
+  }, item.timeoutMs);
+  const b64 = Buffer.from(item.script, "utf16le").toString("base64");
+  child.stdin.write(item.id + ":" + b64 + "\n");
+}
+
+function runPsPooled(script, timeoutMs = 120000) {
+  if (!IS_WIN) return Promise.reject(new Error("PowerShell pool is Windows-only."));
+  return new Promise(resolve => {
+    const id = (++_psReqSeq).toString(36) + Math.random().toString(36).slice(2, 6);
+    _psQueue.push({ id, script, timeoutMs, resolve });
+    drainPsPool();
+  });
+}
+
+// powershell.exe -File with a tree-kill on timeout (execFile's own timeout only kills the parent).
+function runPsFile(tmpFile, options, timeoutMs) {
+  return new Promise(resolve => {
+    let timedOut = false, timer = null;
+    const cp = execFile("powershell.exe", psArgs(tmpFile), { ...options, timeout: 0 }, (e, stdout, stderr) => {
+      clearTimeout(timer);
+      if (e && timedOut) { resolve({ stdout: "[Execution timed out after " + timeoutMs / 1000 + "s]", stderr: "", error: e }); return; }
+      resolve({ stdout: stdout || "", stderr: stderr || "", error: e });
+    });
+    timer = setTimeout(() => { timedOut = true; killProcessTree(cp.pid); }, timeoutMs);
+  });
+}
+
+function auditSummary(args) {
+  try {
+    const a = args || {}, out = {};
+    for (const k of ["command", "path", "file_path", "url", "pid", "name", "tool", "host", "action", "pattern", "target"]) {
+      if (a[k] !== undefined) out[k] = String(typeof a[k] === "string" ? a[k] : JSON.stringify(a[k])).replace(/\s+/g, " ").slice(0, 160);
+    }
+    if (Array.isArray(a.paths)) out.paths = a.paths.slice(0, 5).map(String);
+    return out;
+  } catch { return {}; }
+}
+
+// ================= 4.3 additions =================
+const BUILD = "4.3.0";
+const _lag = monitorEventLoopDelay({ resolution: 20 });
+_lag.enable();
+function stats() {
+  const m = process.memoryUsage();
+  const s = { rssMB: Math.round(m.rss / 1048576), heapMB: Math.round(m.heapUsed / 1048576), lagP99ms: Math.round(_lag.percentile(99) / 1e6), lagMaxMs: Math.round(_lag.max / 1e6), sessions: sessions.size, running: [...sessions.values()].filter(x => !x.exited).length, freeRamMB: Math.round(os.freemem() / 1048576) };
+  _lag.reset();
+  return s;
+}
+function newId() { return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7); }
+
+// ---- optional policy file (hot-reloaded every 5s; no file = defaults) ----
+const POLICY_FILE = process.env.MCPILOT_POLICY_FILE || path.join(__dirname, ".mcpilot-policy.json");
+let _pol = { t: 0, m: -1, d: {} };
+function getPolicy() {
+  const now = Date.now();
+  if (now - _pol.t < 5000) return _pol.d;
+  _pol.t = now;
+  try {
+    const st = fs.statSync(POLICY_FILE);
+    if (st.mtimeMs !== _pol.m) { const d = JSON.parse(fs.readFileSync(POLICY_FILE, "utf8")); _pol.m = st.mtimeMs; _pol.d = d && typeof d === "object" ? d : {}; }
+  } catch (e) { if (e.code === "ENOENT") { _pol.m = -1; _pol.d = {}; } } // an invalid/half-written file keeps the last good policy
+  return _pol.d;
+}
+
+// ---- guards for destructive file operations ----
+const normPath = p => path.resolve(String(p)).replace(/[\\/]+$/, "").toLowerCase();
+const inside = (p, root) => p === root || p.startsWith(root + "\\");
+function pathPolicy(op, target) {
+  if (!target) return null;
+  const pol = getPolicy();
+  if (pol.protect === false) return null;
+  const abs = path.resolve(String(target));
+  const low = normPath(abs);
+  for (const a of (pol.allowPaths || [])) if (inside(low, normPath(a))) return null;
+  if (/^[a-z]:$/.test(low) || low === "") return "Refused: " + op + " on a drive root.";
+  const home = os.homedir();
+  const osDirs = [process.env.SystemRoot || "C:\\Windows", process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
+  for (const r of osDirs) if (inside(low, normPath(r))) return "Refused: " + op + " inside " + r + ". The owner can allow it with allowPaths in .mcpilot-policy.json.";
+  for (const s of [path.join(home, ".ssh"), path.join(home, ".cloudflared")]) if (inside(low, normPath(s))) return "Refused: " + op + " inside " + s + " (credentials).";
+  const folders = [process.env.ProgramData, path.parse(abs).root + "Users", home, path.join(home, "Documents"), path.join(home, "Desktop"), path.join(home, "Downloads"), path.join(home, "AppData"), path.join(home, "OneDrive"), __dirname, ...(pol.protectedPaths || [])].filter(Boolean);
+  for (const f of folders) if (low === normPath(f)) return "Refused: " + op + " on the protected folder " + abs + " itself (files inside it can still be changed).";
+  return null;
+}
+function protectedPid(pid) { return pid === process.pid || pid === process.ppid; }
+
+const CATASTROPHIC = [
+  [/\b(Format-Volume|Clear-Disk|Initialize-Disk)\b/i, "disk formatting or wiping"],
+  [/\bdiskpart\b[\s\S]*\b(clean|format)\b/i, "diskpart clean/format"],
+  [/\bformat(\.com)?\s+[a-z]:/i, "format <drive>"],
+  [/\bvssadmin\b[\s\S]*\bdelete\s+shadows\b/i, "deleting shadow copies"],
+  [/\bbcdedit\b[\s\S]*\/(delete|deletevalue)\b/i, "bcdedit delete"],
+  [/\bcipher\b[\s\S]*\/w[:\s]/i, "cipher /w (wiping free space)"],
+  [/(Remove-Item|\brm\b|\bdel\b|\brd\b|\brmdir\b)[^\n;|&]*?(-Recurse|\/s)\b[^\n;|&]*?\s["']?[a-z]:\\?["']?(\s|$)/i, "a recursive delete of a drive root"],
+  [/(Remove-Item|\brm\b|\bdel\b|\brd\b|\brmdir\b)[^\n;|&]*?\s["']?[a-z]:\\?["']?\s[^\n;|&]*?(-Recurse|\/s)\b/i, "a recursive delete of a drive root"],
+  [/(Remove-Item|\brm\b|\bdel\b|\brd\b|\brmdir\b)[^\n;|&]*?["']?[a-z]:\\(Windows|Users|Program Files( \(x86\))?)["']?(\s|$)/i, "deleting a system folder"],
+  [/\b(Stop-Process|taskkill)\b[^\n;|&]*\b(csrss|wininit|winlogon|lsass|smss)\b/i, "killing a critical Windows process"]
+];
+function commandPolicy(cmd) {
+  const pol = getPolicy();
+  if (pol.commands === "off") return null;
+  const c = String(cmd || "").slice(0, 20000);
+  for (const a of (pol.allowCommands || [])) { try { if (new RegExp(a, "i").test(c)) return null; } catch {} }
+  for (const [re, why] of CATASTROPHIC) if (re.test(c)) return "Refused: this looks like " + why + ". The owner can allow it with allowCommands in .mcpilot-policy.json.";
+  return null;
+}
+
+// ---- undo vault: copy a file aside before it is overwritten, edited or deleted ----
+const VAULT = path.join(process.env.MCPILOT_HOME || process.env.LOCALAPPDATA || os.tmpdir(), "MCPilot", "undo");
+let _vaultPrune = 0;
+function snapshot(file, reason) {
+  try {
+    const u = getPolicy().undo || {};
+    if (u.enabled === false) return null;
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > (Number(u.maxFileMB) || 5) * 1048576) return null;
+    const dir = path.join(VAULT, new Date().toISOString().slice(0, 10));
+    fs.mkdirSync(dir, { recursive: true });
+    const id = newId();
+    const dest = path.join(dir, id + "-" + path.basename(file));
+    fs.copyFileSync(file, dest);
+    fs.writeFileSync(dest + ".json", JSON.stringify({ id, original: path.resolve(file), reason, size: st.size, at: new Date().toISOString() }));
+    pruneVaultSoon();
+    return id;
+  } catch { return null; }
+}
+function pruneVaultSoon() {
+  const now = Date.now();
+  if (now - _vaultPrune < 600000) return;
+  _vaultPrune = now;
+  setImmediate(() => {
+    try {
+      const u = getPolicy().undo || {};
+      const keep = (Number(u.keepDays) || 7) * 86400000, cap = (Number(u.maxMB) || 300) * 1048576;
+      for (const d of fs.readdirSync(VAULT)) if (/^\d{4}-\d{2}-\d{2}$/.test(d) && Date.parse(d) < Date.now() - keep) fs.rmSync(path.join(VAULT, d), { recursive: true, force: true });
+      let total = 0; const files = [];
+      for (const d of fs.readdirSync(VAULT)) { const dp = path.join(VAULT, d); try { for (const f of fs.readdirSync(dp)) { const fp = path.join(dp, f); const s = fs.statSync(fp); total += s.size; files.push({ fp, t: s.mtimeMs, s: s.size }); } } catch {} }
+      files.sort((a, b) => a.t - b.t);
+      while (total > cap && files.length) { const f = files.shift(); try { fs.unlinkSync(f.fp); total -= f.s; } catch {} }
+    } catch {}
+  });
+}
+
+// ---- optional allowlist for the static (shared) key: log-only by default, "enforce" rejects it from other addresses ----
+let _cidr = { key: "", bl: null };
+const _seenOutside = new Map();
+function cidrList(cidrs) {
+  const key = cidrs.join(",");
+  if (_cidr.key === key) return _cidr.bl;
+  const bl = new net.BlockList();
+  for (const c of cidrs) {
+    try { const [addr, len] = String(c).trim().split("/"); const fam = net.isIPv6(addr) ? "ipv6" : "ipv4"; if (len === undefined) bl.addAddress(addr, fam); else bl.addSubnet(addr, Number(len), fam); } catch {}
+  }
+  _cidr = { key, bl };
+  return bl;
+}
+function applyStaticKeyPolicy(ctx, ip, env) {
+  if (!ctx || ctx.type !== "static") return ctx;
+  const pol = env.policy || getPolicy().staticKey || {};
+  const cidrs = Array.isArray(pol.cidrs) ? pol.cidrs : [];
+  if (!cidrs.length || env.isLoopback(ip)) return ctx;
+  const addr = String(ip || "").replace(/^::ffff:/i, "");
+  let allowed = false;
+  try { allowed = cidrList(cidrs).check(addr, net.isIPv6(addr) ? "ipv6" : "ipv4"); } catch {}
+  if (allowed) return ctx;
+  const enforce = pol.mode === "enforce";
+  const now = Date.now();
+  if (now - (_seenOutside.get(addr) || 0) > 3600000) {
+    if (_seenOutside.size > 2000) _seenOutside.clear();
+    _seenOutside.set(addr, now);
+    env.log(enforce ? "STATIC_KEY_BLOCKED" : "STATIC_KEY_OUTSIDE_ALLOWLIST", "static key used from " + addr + (enforce ? " (rejected)" : " (allowed: log-only mode)"));
+  }
+  return enforce ? null : ctx;
+}
+
+// ---- durable audit log: one JSON line per event, daily files, 60-day retention ----
+const AUDIT_DIR = process.env.MCPILOT_LOG_DIR || path.join(__dirname, "logs");
+let _auditPrune = 0;
+function audit(rec) {
+  try {
+    const d = new Date();
+    fs.mkdirSync(AUDIT_DIR, { recursive: true });
+    fs.appendFileSync(path.join(AUDIT_DIR, "audit-" + d.toISOString().slice(0, 10) + ".jsonl"), JSON.stringify({ t: d.toISOString(), ...rec }) + "\n");
+    if (Date.now() - _auditPrune > 3600000) {
+      _auditPrune = Date.now();
+      setImmediate(() => { try { const cut = Date.now() - (Number((getPolicy().audit || {}).keepDays) || 60) * 86400000; for (const f of fs.readdirSync(AUDIT_DIR)) { const m = /^audit-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(f); if (m && Date.parse(m[1]) < cut) fs.unlinkSync(path.join(AUDIT_DIR, f)); } } catch {} });
+    }
+  } catch {}
+}
+
+// ---- ?profile=core: a short tool list for small local models ----
+const CORE_TOOLS = new Set(["read_files", "read_file_lines", "list_directory", "tree_view", "search_files", "get_file_info", "file_exists", "exists", "write_file", "edit_block", "replace_file_content", "create_directory", "move_file", "copy_file", "delete_file", "execute_command", "powershell_run", "cmd_run", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions", "list_processes", "system_info", "web_fetch", "web_search", "time_now", "get_mcpilot_logs", "search_tools"]);
+function filterToolDefs(list, categoryFn) {
+  const ctx = getContext();
+  let filtered = String(ctx.profile || "").toLowerCase() === "core" ? list.filter(t => CORE_TOOLS.has(t.name)) : list;
+  const ts = String(ctx.toolsets || "").trim();
+  if (ts && typeof categoryFn === "function") {
+    const wanted = new Set(ts.toLowerCase().split(/[,\s]+/).filter(Boolean));
+    if (wanted.size && !wanted.has("all")) filtered = filtered.filter(t => wanted.has(categoryFn(t).toLowerCase()));
+  }
+  return filtered;
+}
+
+module.exports = { BUILD, PS_BOM, psArgs, getPolicy, pathPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, runCommand, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, auditSummary };

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Authorize · MCPilot</title>
+    <link rel="stylesheet" href="/assets/app.css">
+  </head>
+  <body class="oauth-body">
+    <main class="oauth-card">
+      <span class="brand-mark large-mark"><span class="brand-glyph">M</span><span class="brand-pulse"></span></span>
+      <p class="eyebrow">MCPILOT / CLIENT ACCESS</p>
+      <h1>Authorize this<br><em>connection.</em></h1>
+      <p class="oauth-intro">A client is requesting access to the MCPilot tools on this machine. Review who is asking and what they can do.</p>
+      <div class="oauth-client"><small>REQUESTING CLIENT</small><strong>__CLIENT_NAME__</strong><code>__CLIENT_ID__</code></div>
+      <div class="oauth-client"><small>REDIRECT TARGET</small><strong>__REDIRECT_HOST__</strong><code>Only this registered destination receives the authorization code.</code></div>
+      <div class="oauth-scopes"><small>REQUESTED ACCESS</small><strong>__SCOPES__</strong><p>Read can inspect data. Write can change files or settings. Admin can use elevated system tools.</p></div>
+      <form method="post" action="/authorize/decision" class="oauth-form" autocomplete="off">
+        <input type="hidden" name="request_id" value="__REQUEST_ID__">
+        <label class="field-label" for="oauthToken">MCPILOT KEY</label>
+        <input id="oauthToken" name="oauth_access_key" type="text" class="secret-entry" autocomplete="one-time-code" required placeholder="Paste or enter your existing key" spellcheck="false" autocapitalize="none" autocorrect="off">
+        <label class="oauth-consent"><input type="checkbox" name="consent" value="yes" required><span>I trust this client and approve the requested access.</span></label>
+        <button type="submit" class="primary-button oauth-submit">Authorize connection <span>↗</span></button>
+      </form>
+      <p class="oauth-foot"><span class="secure-dot"></span> The key is checked by MCPilot and is never returned to the client.</p>
+    </main>
+    <div class="login-build oauth-build">MCPILOT <span>OAUTH 2.1 · PKCE</span><span class="build-separator">/</span> LOCAL FIRST</div>
+  </body>
+</html>
