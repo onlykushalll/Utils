@@ -105,6 +105,49 @@ test("Rust native fast-path & zero rate limits across 60 concurrent/batched auth
   assert.ok(uncapped.text.length >= 120000, "unlimited:true returned " + uncapped.text.length);
 });
 
+test("Multi-AI concurrency: per-session admin isolation, same-file edit locks, & PowerShell CWD isolation", async () => {
+  const aiAlpha = { "Mcp-Session-Id": "ai-alpha-session" };
+  const aiBeta = { "Mcp-Session-Id": "ai-beta-session" };
+
+  // 1. Unlocking admin in Alpha must NOT leak elevation to Beta, and Beta disabling must NOT disarm Alpha
+  const alphaOn = await call("toggle_admin_mode", { enable: true, password: ADMIN_PASS }, aiAlpha);
+  assert.equal(alphaOn.ok, true, alphaOn.text);
+  const alphaStatus = JSON.parse((await call("check_admin_status", {}, aiAlpha)).text);
+  const betaStatus = JSON.parse((await call("check_admin_status", {}, aiBeta)).text);
+  assert.equal(alphaStatus.sessionIsolated, true);
+  assert.equal(alphaStatus.adminModeEnabled, true);
+  assert.equal(betaStatus.adminModeEnabled, false, "Other AI session must NOT inherit Admin Mode");
+
+  const betaOff = await call("toggle_admin_mode", { enable: false }, aiBeta);
+  assert.equal(betaOff.ok, true);
+  const alphaStillOn = JSON.parse((await call("check_admin_status", {}, aiAlpha)).text);
+  assert.equal(alphaStillOn.adminModeEnabled, true, "Disabling Admin in Beta must NOT disarm Alpha");
+  await call("toggle_admin_mode", { enable: false }, aiAlpha);
+
+  // 2. Concurrent edits to the same file must serialize cleanly without losing updates
+  const sharedFile = path.join(SANDBOX, "shared-concurrent.txt");
+  fs.writeFileSync(sharedFile, Array.from({ length: 8 }, (_, i) => `SLOT_${i}=pending`).join("\n") + "\n", "utf8");
+  const edits = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      call("edit_block", { file_path: sharedFile, old_string: `SLOT_${i}=pending`, new_string: `SLOT_${i}=done` }, i % 2 === 0 ? aiAlpha : aiBeta)
+    )
+  );
+  assert.equal(edits.every(r => r.ok), true, "All concurrent same-file edits must succeed");
+  const finalBody = fs.readFileSync(sharedFile, "utf8");
+  for (let i = 0; i < 8; i++) {
+    assert.match(finalBody, new RegExp(`SLOT_${i}=done`), `Lost concurrent edit for SLOT_${i}`);
+  }
+
+  // 3. Concurrent PowerShell pool calls must run cleanly without state bleed
+  const psBurst = await Promise.all([
+    call("service_list", { name: "Spooler" }, aiAlpha),
+    call("env_get", { name: "OS" }, aiBeta),
+    call("disk_usage", { drive: "C" }, aiAlpha),
+    call("registry_get", { path: "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion" }, aiBeta)
+  ]);
+  assert.equal(psBurst.every(r => r.ok), true, "Multi-worker PowerShell pool burst failed");
+});
+
 test("Admin password gate (scrypt hash): enforces password on enable without burning attempts on prompt, scrubs secrets, locks globally", async () => {
   // Omitting password 6 times must prompt cleanly without consuming brute-force lockout quota
   for (let i = 0; i < 6; i++) {

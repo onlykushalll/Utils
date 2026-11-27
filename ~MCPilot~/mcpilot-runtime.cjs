@@ -84,7 +84,7 @@ function startSession(command, opts = {}) {
     fs.writeFileSync(scriptFile, PS_BOM + command, "utf8");
     child = spawn("powershell.exe", psArgs(scriptFile), { cwd, stdio, windowsHide: true });
   }
-  const s = { pid: child.pid || -(++seq), child, command: String(command), shell, startedAt: Date.now(), endedAt: null, exited: false, exitCode: null, signal: null,
+  const s = { pid: child.pid || -(++seq), child, command: String(command), shell, owner: opts.owner || getContext().adminSessionKey || "shared", startedAt: Date.now(), endedAt: null, exited: false, exitCode: null, signal: null,
     all: "", unread: "", total: 0, truncated: false, unreadCut: false, waiters: [], timers: [], hardTimedOut: false };
   const finish = (code, signal) => {
     if (s.exited) return;
@@ -159,7 +159,7 @@ async function interact(s, a = {}) {
 }
 function killSession(pid) { const s = getSession(pid); if (!s) return false; if (!s.exited) killProcessTree(s.pid); return true; }
 function listSessions() {
-  return [...sessions.values()].map(s => "PID " + s.pid + " " + (s.exited ? "finished(" + (s.exitCode === null ? s.signal : s.exitCode) + ")" : "running") + " " + Math.round(((s.endedAt || Date.now()) - s.startedAt) / 1000) + "s [" + s.shell + "] " + JSON.stringify(s.command.replace(/\s+/g, " ").slice(0, 60)));
+  return [...sessions.values()].map(s => "PID " + s.pid + " " + (s.exited ? "finished(" + (s.exitCode === null ? s.signal : s.exitCode) + ")" : "running") + " " + Math.round(((s.endedAt || Date.now()) - s.startedAt) / 1000) + "s [" + s.shell + (s.owner ? " owner:" + String(s.owner).slice(0, 18) : "") + "] " + JSON.stringify(s.command.replace(/\s+/g, " ").slice(0, 60)));
 }
 
 // Run a command and return when it exits OR after softMs (then it keeps running as a session the caller can poll).
@@ -302,15 +302,18 @@ function dnsWithFallback(dns) {
   return out;
 }
 
-// Warm pooled PowerShell worker for fast (~15-60ms) repeated internal commands without cold CLR startup.
+// Warm pooled PowerShell workers (up to 3 concurrent) for fast isolated repeated internal commands without cross-AI state bleed.
+const MAX_PS_WORKERS = 3;
 const PS_BOOT = [
   "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)",
   "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
   "$ProgressPreference = 'SilentlyContinue'",
+  "$__mcpBaseLoc = (Get-Location).Path",
   "while ($null -ne ($line = [Console]::In.ReadLine())) {",
   "  $sep = $line.IndexOf(':'); if ($sep -lt 1) { continue }",
   "  $rid = $line.Substring(0, $sep); $b64 = $line.Substring($sep + 1)",
-  "  $global:LASTEXITCODE = 0; $Error.Clear(); $errText = ''; $outText = ''; $okFlag = $true",
+  "  $global:LASTEXITCODE = 0; $Error.Clear(); $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'",
+  "  $errText = ''; $outText = ''; $okFlag = $true",
   "  try {",
   "    $code = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))",
   "    $sb = [scriptblock]::Create($code)",
@@ -325,55 +328,61 @@ const PS_BOOT = [
   "    $errText = $sbErr.ToString().Trim()",
   "    if ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $okFlag = $false }",
   "    if ($errText -and -not $outText.Trim()) { $okFlag = $false }",
-  "  } catch { $okFlag = $false; $errText = $_.Exception.Message }",
+  "  } catch { $okFlag = $false; $errText = $_.Exception.Message } finally { try { Set-Location -LiteralPath $__mcpBaseLoc } catch {}; $ErrorActionPreference = 'Continue' }",
   "  $payload = ([PSCustomObject]@{ ok = $okFlag; out = $outText; err = $errText; code = [int]$global:LASTEXITCODE } | ConvertTo-Json -Compress)",
   "  [Console]::Out.WriteLine('__MCPILOT_RES__' + $rid + ':' + $payload)",
   "  [Console]::Out.Flush()",
   "}"
 ].join("\n");
 
-let _psPool = null;
+const _psWorkers = [];
 const _psQueue = [];
-let _psActive = null;
 let _psReqSeq = 0;
 
-function resetPsPool() {
-  if (_psPool) {
-    const p = _psPool;
-    _psPool = null;
-    try { p.stdin.destroy(); } catch {}
-    if (p.pid) killProcessTree(p.pid);
+function destroyPsWorker(w) {
+  if (!w) return;
+  const idx = _psWorkers.indexOf(w);
+  if (idx >= 0) _psWorkers.splice(idx, 1);
+  if (w.active) {
+    const cur = w.active;
+    w.active = null;
+    clearTimeout(cur.timer);
   }
+  try { w.proc.stdin.destroy(); } catch {}
+  if (w.proc.pid) killProcessTree(w.proc.pid);
+}
+
+function resetPsPool() {
+  for (const w of _psWorkers.slice()) destroyPsWorker(w);
 }
 process.once("exit", resetPsPool);
 
-function ensurePsPool() {
-  if (_psPool && _psPool.exitCode === null && !_psPool.killed) return _psPool;
+function spawnPsWorker() {
   const bootB64 = Buffer.from(PS_BOOT, "utf16le").toString("base64");
   const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", bootB64], {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true
   });
-  let buf = "";
-  let noise = "";
+  const worker = { proc: child, active: null, uses: 0, buf: "", noise: "" };
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
-  child.stderr.on("data", d => { if (_psActive) _psActive.rawErr += d; });
+  child.stderr.on("data", d => { if (worker.active) worker.active.rawErr += d; });
   child.stdout.on("data", chunk => {
-    buf += chunk;
+    worker.buf += chunk;
     let idx;
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).replace(/\r$/, "");
-      buf = buf.slice(idx + 1);
-      if (_psActive && line.startsWith("__MCPILOT_RES__" + _psActive.id + ":")) {
-        const rawJson = line.slice(("__MCPILOT_RES__" + _psActive.id + ":").length);
-        const cur = _psActive;
-        _psActive = null;
+    while ((idx = worker.buf.indexOf("\n")) >= 0) {
+      const line = worker.buf.slice(0, idx).replace(/\r$/, "");
+      worker.buf = worker.buf.slice(idx + 1);
+      if (worker.active && line.startsWith("__MCPILOT_RES__" + worker.active.id + ":")) {
+        const rawJson = line.slice(("__MCPILOT_RES__" + worker.active.id + ":").length);
+        const cur = worker.active;
+        worker.active = null;
         clearTimeout(cur.timer);
+        const noise = worker.noise;
+        worker.noise = "";
         try {
           const parsed = JSON.parse(rawJson);
           const stdout = (noise ? noise + "\n" : "") + (parsed.out || "");
-          noise = "";
           if (!parsed.ok) {
             const msg = parsed.err || stdout.trim() || ("PowerShell exit code " + parsed.code);
             cur.resolve({ stdout, stderr: parsed.err || "", error: Object.assign(new Error(msg), { code: parsed.code || 1 }) });
@@ -381,56 +390,54 @@ function ensurePsPool() {
             cur.resolve({ stdout, stderr: parsed.err || "", error: null });
           }
         } catch (e) {
-          noise = "";
           cur.resolve({ stdout: "", stderr: "", error: e });
         }
         drainPsPool();
       } else if (line) {
-        noise += (noise ? "\n" : "") + line;
+        worker.noise += (worker.noise ? "\n" : "") + line;
       }
     }
   });
   child.on("exit", () => {
-    if (_psPool === child) _psPool = null;
-    if (_psActive) {
-      const cur = _psActive;
-      _psActive = null;
-      clearTimeout(cur.timer);
-      cur.resolve({ stdout: "", stderr: cur.rawErr || "", error: new Error("Warm PowerShell worker exited unexpectedly.") });
-    }
+    const cur = worker.active;
+    destroyPsWorker(worker);
+    if (cur) cur.resolve({ stdout: "", stderr: cur.rawErr || "", error: new Error("Warm PowerShell worker exited unexpectedly.") });
     drainPsPool();
   });
   child.stdin.on("error", () => {});
-  _psPool = child;
-  _psPool._uses = 0;
-  return child;
+  _psWorkers.push(worker);
+  return worker;
 }
 
 function drainPsPool() {
-  if (_psActive || !_psQueue.length) return;
-  const item = _psQueue.shift();
-  const child = ensurePsPool();
-  if (_psPool._uses++ >= 500) {
-    resetPsPool();
-    drainPsPoolWith(ensurePsPool(), item);
-    return;
+  while (_psQueue.length > 0) {
+    let worker = _psWorkers.find(w => !w.active && w.proc.exitCode === null && !w.proc.killed);
+    if (worker && worker.uses >= 500) {
+      destroyPsWorker(worker);
+      worker = null;
+    }
+    if (!worker) {
+      if (_psWorkers.length >= MAX_PS_WORKERS) return;
+      worker = spawnPsWorker();
+    }
+    const item = _psQueue.shift();
+    worker.uses += 1;
+    drainPsPoolWith(worker, item);
   }
-  drainPsPoolWith(child, item);
 }
 
-function drainPsPoolWith(child, item) {
-  _psActive = item;
+function drainPsPoolWith(worker, item) {
+  worker.active = item;
   item.rawErr = "";
   item.timer = setTimeout(() => {
-    if (_psActive === item) {
-      _psActive = null;
-      resetPsPool();
+    if (worker.active === item) {
+      destroyPsWorker(worker);
       item.resolve({ stdout: "[Execution timed out after " + item.timeoutMs / 1000 + "s]", stderr: "", error: new Error("Timed out") });
       drainPsPool();
     }
   }, item.timeoutMs);
   const b64 = Buffer.from(item.script, "utf16le").toString("base64");
-  child.stdin.write(item.id + ":" + b64 + "\n");
+  worker.proc.stdin.write(item.id + ":" + b64 + "\n");
 }
 
 function runPsPooled(script, timeoutMs = 120000) {
@@ -512,7 +519,6 @@ function runNative(op, args = {}, timeoutMs = 15000) {
     const id = ++_nativeSeq;
     const timer = setTimeout(() => {
       _nativePending.delete(id);
-      resetNativeWorker("Native Win32 operation timed out.");
       reject(new Error("Native Win32 operation timed out."));
     }, Math.max(500, timeoutMs));
     if (timer.unref) timer.unref();
@@ -753,4 +759,29 @@ function filterToolDefs(list, categoryFn) {
   return filtered;
 }
 
-module.exports = { BUILD, PS_BOM, psArgs, getPolicy, pathPolicy, secretReadPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, runCommand, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, hasNativeHelper, runNative, resetNativeWorker, auditSummary };
+// ---- per-resource async FIFO lock (prevents same-file edit races & desktop input interleaving without blocking independent work) ----
+const _resourceLocks = new Map();
+async function withLock(key, fn) {
+  const k = String(key || "default");
+  const prev = _resourceLocks.get(k) || Promise.resolve();
+  let release;
+  const next = new Promise(resolve => { release = resolve; });
+  const tail = prev.then(() => next, () => next);
+  _resourceLocks.set(k, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (_resourceLocks.get(k) === tail) _resourceLocks.delete(k);
+  }
+}
+
+async function withPathLocks(paths, fn) {
+  const keys = Array.from(new Set((paths || []).filter(Boolean).map(p => "file:" + normPath(p)))).sort();
+  if (!keys.length) return fn();
+  const runAt = i => (i >= keys.length ? fn() : withLock(keys[i], () => runAt(i + 1)));
+  return runAt(0);
+}
+
+module.exports = { BUILD, PS_BOM, psArgs, getPolicy, pathPolicy, secretReadPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, runCommand, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, hasNativeHelper, runNative, resetNativeWorker, auditSummary, withLock, withPathLocks, normPath };

@@ -664,9 +664,32 @@ function describeToolRisk(tool) {
   return { riskLevel: "standard", effects: ["Can change files, settings, network state, or external services."] };
 }
 
-// ─── Admin Privileges & Mode State ─────────────────
-let ADMIN_MODE = false;
+// ─── Admin Privileges & Mode State (Isolated per Session / AI Client) ─────────
+const adminEnabledSessions = new Set();
 let isProcAdminCached = null;
+
+function getAdminSessionKey() {
+  return String(rt.getContext().adminSessionKey || "global");
+}
+function isAdminEnabled(explicitKey) {
+  return adminEnabledSessions.has(explicitKey || getAdminSessionKey());
+}
+function setAdminEnabled(enable, explicitKey) {
+  const k = explicitKey || getAdminSessionKey();
+  if (enable) adminEnabledSessions.add(k);
+  else adminEnabledSessions.delete(k);
+}
+function resolveAdminSessionKey(req, suppliedSessionId = "") {
+  const sid = String(suppliedSessionId || req.headers["mcp-session-id"] || "").trim();
+  if (sid && /^[A-Za-z0-9._~-]{1,128}$/.test(sid)) return "mcp:" + sid;
+  const auth = authContext(req);
+  if (auth && auth.type === "oauth" && auth.clientId) return "oauth:" + auth.clientId;
+  const cookieSid = getCookie(req, SESSION_COOKIE);
+  if (cookieSid && isBrowserSession(req)) return "browser:" + crypto.createHash("sha256").update(cookieSid).digest("hex").slice(0, 16);
+  const clientHdr = String(req.headers["x-ai-client"] || req.headers["x-client-id"] || "").trim();
+  if (clientHdr && /^[A-Za-z0-9._:-]{1,64}$/.test(clientHdr)) return "client:" + clientHdr;
+  return "static:" + crypto.createHash("sha256").update(AUTH_TOKEN).digest("hex").slice(0, 12);
+}
 
 async function checkIsAdminProcess() {
   if (process.platform !== "win32") return typeof process.geteuid === "function" && process.geteuid() === 0;
@@ -713,7 +736,7 @@ function formatManagedOutput(managed, content = managed.output) {
 
 function startManagedProcess(command, cwd, forceElevated = false) {
   const shell = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
-  const isElevated = forceElevated || ADMIN_MODE;
+  const isElevated = forceElevated || isAdminEnabled();
   let finalCmd = command;
   if (isElevated && process.platform === "win32" && !isProcAdminCached) {
     finalCmd = `Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "${command.replace(/"/g, '`"')}"'`;
@@ -766,7 +789,7 @@ function execFileAsync(file, args, opts = {}) {
 // ─── PowerShell helper (warm worker pool + UAC / temp .ps1 fallback) ─────────
 async function ps(command, timeoutMs = 120000, forceElevated = false, preventElevated = false) {
   const effectiveTimeout = (typeof timeoutMs === "number" && timeoutMs > 0) ? Math.min(timeoutMs, 600000) : 120000;
-  const isElevated = preventElevated ? false : (forceElevated || ADMIN_MODE);
+  const isElevated = preventElevated ? false : (forceElevated || isAdminEnabled());
   const isProcAdmin = preventElevated ? false : await checkIsAdminProcess();
 
   const needsFileIsolation = (isElevated && !isProcAdmin) || /^\s*(?:#requires|using\s)/im.test(command) || /(?:^|[;\r\n|&]\s*)exit(?:\s|$)/i.test(command);
@@ -1194,8 +1217,9 @@ function findRipgrepExe() {
 const tools = {
   // ── [TOOL #1] HIGH-RISK CONFIDENTIAL ADMIN ELEVATION CONTROL ──
   toggle_admin_mode: async a => {
-    const targetEnable = a && a.enable !== undefined ? !!a.enable : !ADMIN_MODE;
     const ctx = rt.getContext();
+    const adminKey = getAdminSessionKey();
+    const targetEnable = a && a.enable !== undefined ? !!a.enable : !isAdminEnabled(adminKey);
     const callerIp = ctx.clientIp || "127.0.0.1";
     const requirePassword = targetEnable && hasAdminPasswordConfigured();
     if (requirePassword) {
@@ -1215,26 +1239,31 @@ const tools = {
       }
       registerAdminPassSuccess(callerIp);
     }
-    ADMIN_MODE = targetEnable;
+    setAdminEnabled(targetEnable, adminKey);
+    const activeNow = isAdminEnabled(adminKey);
     const isProcAdmin = await checkIsAdminProcess();
-    if (ADMIN_MODE) {
+    if (activeNow) {
       return ok(
         `🚨 [ADMIN MODE ENABLED] 🚨\n` +
+        `Session Isolation: active (this AI/client session only; ${adminEnabledSessions.size} total elevated session(s))\n` +
         `Server Process Elevation Status: ${isProcAdmin ? "Administrator Process (zero UAC prompts — seamless headless elevation active)" : "Standard User Process (WARNING: elevated calls require interactive UAC approval unless MCPilot_Watchdog is configured with Highest Privileges via scripts\\Configure-Elevation.ps1)"}`
       );
     } else {
-      return ok(`🔒 [ADMIN MODE DISABLED] 🔒\nAdministrator toggle disabled.\nServer Process Elevation Status: ${isProcAdmin ? "Administrator Process" : "Standard User Process"}`);
+      return ok(`🔒 [ADMIN MODE DISABLED] 🔒\nAdministrator toggle disabled for this session (${adminEnabledSessions.size} other elevated session(s)).\nServer Process Elevation Status: ${isProcAdmin ? "Administrator Process" : "Standard User Process"}`);
     }
   },
 
   check_admin_status: async () => {
     const isProcAdmin = await checkIsAdminProcess();
+    const activeNow = isAdminEnabled();
     return ok(JSON.stringify({
-      adminModeEnabled: ADMIN_MODE,
+      adminModeEnabled: activeNow,
+      sessionIsolated: true,
+      adminSessionsActive: adminEnabledSessions.size,
       adminPasswordRequired: hasAdminPasswordConfigured(),
       nativeAccelerated: rt.hasNativeHelper(),
       isProcessAdmin: isProcAdmin,
-      elevationMode: isProcAdmin ? "native-elevated-no-uac" : (ADMIN_MODE ? "uac-runas-interactive" : "standard-user"),
+      elevationMode: isProcAdmin ? "native-elevated-no-uac" : (activeNow ? "uac-runas-interactive" : "standard-user"),
       platform: process.platform,
       processId: process.pid,
       username: os.userInfo().username
@@ -1584,11 +1613,13 @@ const tools = {
       if (typeof a.content !== "string") return err("Missing 'content' parameter (string).");
       const blocked = rt.pathPolicy("overwrite", targetPath);
       if (blocked) return err(blocked);
-      fs.mkdirSync(path.dirname(path.resolve(targetPath)), { recursive: true });
-      let undoId = null;
-      if (a.mode === "append") fs.appendFileSync(targetPath, a.content);
-      else { undoId = rt.snapshot(targetPath, "write_file"); fs.writeFileSync(targetPath, a.content); }
-      return ok(`Wrote ${targetPath} (${a.content.split("\n").length} lines)` + (undoId ? ` [undo snapshot ${undoId}]` : ""));
+      return await rt.withLock("file:" + rt.normPath(targetPath), async () => {
+        fs.mkdirSync(path.dirname(path.resolve(targetPath)), { recursive: true });
+        let undoId = null;
+        if (a.mode === "append") fs.appendFileSync(targetPath, a.content);
+        else { undoId = rt.snapshot(targetPath, "write_file"); fs.writeFileSync(targetPath, a.content); }
+        return ok(`Wrote ${targetPath} (${a.content.split("\n").length} lines)` + (undoId ? ` [undo snapshot ${undoId}]` : ""));
+      });
     } catch (e) { return err(e.message); }
   },
 
@@ -1599,9 +1630,11 @@ const tools = {
       if (!fs.existsSync(filePath)) return err(`File not found: ${filePath}`);
       const why = rt.pathPolicy("edit", filePath);
       if (why) return err(why);
-      const r = rt.editFile(filePath, a.target, a.replacement, "first");
-      if (!r.ok) return err(r.error.replace(/old_string/g, "target"));
-      return ok(`Successfully replaced target in ${filePath}\n${r.diff || ""}`);
+      return await rt.withLock("file:" + rt.normPath(filePath), async () => {
+        const r = rt.editFile(filePath, a.target, a.replacement, "first");
+        if (!r.ok) return err(r.error.replace(/old_string/g, "target"));
+        return ok(`Successfully replaced target in ${filePath}\n${r.diff || ""}`);
+      });
     } catch (e) { return err(e.message); }
   },
 
@@ -1660,11 +1693,11 @@ const tools = {
     } catch (e) { return err(e.message); }
   },
 
-  move_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const why = rt.pathPolicy("move", a.source) || rt.pathPolicy("overwrite", a.destination); if (why) return err(why); fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); if (fs.existsSync(a.destination)) rt.snapshot(a.destination, "move_file overwrite"); fs.renameSync(a.source, a.destination); return ok(`Moved ${a.source} → ${a.destination}`); } catch (e) { return err(e.message); } },
-  copy_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const secWhy = rt.secretReadPolicy("copy", a.source); if (secWhy) return err(secWhy); const why = rt.pathPolicy("overwrite", a.destination); if (why) return err(why); fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); const undoId = fs.existsSync(a.destination) ? rt.snapshot(a.destination, "copy_file overwrite") : null; fs.copyFileSync(a.source, a.destination); return ok(`Copied` + (undoId ? ` [undo snapshot ${undoId}]` : "")); } catch (e) { return err(e.message); } },
-  delete_file: async a => { try { if (!a.path) return err("path is required."); const why = rt.pathPolicy("delete", a.path); if (why) return err(why); let undoId = null; try { if (fs.statSync(a.path).isFile()) undoId = rt.snapshot(a.path, "delete_file"); } catch {} if (a.recursive) fs.rmSync(a.path, { recursive: true }); else fs.unlinkSync(a.path); return ok(`Deleted` + (undoId ? ` [undo snapshot ${undoId}]` : "")); } catch (e) { return err(e.message); } },
+  move_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const why = rt.pathPolicy("move", a.source) || rt.pathPolicy("overwrite", a.destination); if (why) return err(why); return await rt.withPathLocks([a.source, a.destination], async () => { fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); if (fs.existsSync(a.destination)) rt.snapshot(a.destination, "move_file overwrite"); fs.renameSync(a.source, a.destination); return ok(`Moved ${a.source} → ${a.destination}`); }); } catch (e) { return err(e.message); } },
+  copy_file: async a => { try { if (!a.source || !a.destination) return err("source and destination are required."); const secWhy = rt.secretReadPolicy("copy", a.source); if (secWhy) return err(secWhy); const why = rt.pathPolicy("overwrite", a.destination); if (why) return err(why); return await rt.withPathLocks([a.source, a.destination], async () => { fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true }); const undoId = fs.existsSync(a.destination) ? rt.snapshot(a.destination, "copy_file overwrite") : null; fs.copyFileSync(a.source, a.destination); return ok(`Copied` + (undoId ? ` [undo snapshot ${undoId}]` : "")); }); } catch (e) { return err(e.message); } },
+  delete_file: async a => { try { if (!a.path) return err("path is required."); const why = rt.pathPolicy("delete", a.path); if (why) return err(why); return await rt.withLock("file:" + rt.normPath(a.path), async () => { let undoId = null; try { if (fs.statSync(a.path).isFile()) undoId = rt.snapshot(a.path, "delete_file"); } catch {} if (a.recursive) fs.rmSync(a.path, { recursive: true }); else fs.unlinkSync(a.path); return ok(`Deleted` + (undoId ? ` [undo snapshot ${undoId}]` : "")); }); } catch (e) { return err(e.message); } },
   get_file_info: async a => { try { if (!a.path) return err("path is required."); const s = fs.statSync(a.path); return ok(`size: ${s.size}\nisDirectory: ${s.isDirectory()}\nisFile: ${s.isFile()}\ncreated: ${s.birthtime.toISOString()}\nmodified: ${s.mtime.toISOString()}\npermissions: ${(s.mode & 0o777).toString(8)}`); } catch (e) { return err(e.message); } },
-  edit_block: async a => { try { const f = a.file_path || a.path; const oldStr = a.old_string !== undefined ? a.old_string : a.oldText; const newStr = a.new_string !== undefined ? a.new_string : a.newText; if (!f || typeof oldStr !== "string" || typeof newStr !== "string") return err("file_path, old_string and new_string are required."); const why = rt.pathPolicy("edit", f); if (why) return err(why); const r = rt.editFile(f, oldStr, newStr, a.expected_replacements); return r.ok ? ok(`Replaced ${r.count} occurrence(s) in ${f}\n${r.diff || ""}`) : err(r.error); } catch (e) { return err(e.message); } },
+  edit_block: async a => { try { const f = a.file_path || a.path; const oldStr = a.old_string !== undefined ? a.old_string : a.oldText; const newStr = a.new_string !== undefined ? a.new_string : a.newText; if (!f || typeof oldStr !== "string" || typeof newStr !== "string") return err("file_path, old_string and new_string are required."); const why = rt.pathPolicy("edit", f); if (why) return err(why); return await rt.withLock("file:" + rt.normPath(f), async () => { const r = rt.editFile(f, oldStr, newStr, a.expected_replacements); return r.ok ? ok(`Replaced ${r.count} occurrence(s) in ${f}\n${r.diff || ""}`) : err(r.error); }); } catch (e) { return err(e.message); } },
   search_files: async a => {
     try {
       const root = path.resolve(a.path || "");
@@ -1829,39 +1862,42 @@ const tools = {
       const resolvedPath = path.resolve(targetPath);
       const blocked = rt.pathPolicy("overwrite", resolvedPath);
       if (blocked) return err(blocked);
-      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 
-      const buffer = Buffer.from(base64Data, "base64");
-      const mode = a.mode || "append"; // "write", "append", or "patch"
-      const offset = a.offset !== undefined ? parseInt(a.offset, 10) : null;
+      return await rt.withLock("file:" + rt.normPath(resolvedPath), async () => {
+        fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 
-      let fd;
-      if (mode === "write" && (offset === null || offset === 0)) {
-        fd = fs.openSync(resolvedPath, "w");
-        fs.writeSync(fd, buffer, 0, buffer.length, 0);
-      } else if (offset !== null && offset >= 0) {
-        if (!fs.existsSync(resolvedPath)) {
-          fd = fs.openSync(resolvedPath, "w+");
+        const buffer = Buffer.from(base64Data, "base64");
+        const mode = a.mode || "append"; // "write", "append", or "patch"
+        const offset = a.offset !== undefined ? parseInt(a.offset, 10) : null;
+
+        let fd;
+        if (mode === "write" && (offset === null || offset === 0)) {
+          fd = fs.openSync(resolvedPath, "w");
+          fs.writeSync(fd, buffer, 0, buffer.length, 0);
+        } else if (offset !== null && offset >= 0) {
+          if (!fs.existsSync(resolvedPath)) {
+            fd = fs.openSync(resolvedPath, "w+");
+          } else {
+            fd = fs.openSync(resolvedPath, "r+");
+          }
+          fs.writeSync(fd, buffer, 0, buffer.length, offset);
         } else {
-          fd = fs.openSync(resolvedPath, "r+");
+          fd = fs.openSync(resolvedPath, "a");
+          fs.writeSync(fd, buffer, 0, buffer.length, null);
         }
-        fs.writeSync(fd, buffer, 0, buffer.length, offset);
-      } else {
-        fd = fs.openSync(resolvedPath, "a");
-        fs.writeSync(fd, buffer, 0, buffer.length, null);
-      }
-      fs.closeSync(fd);
+        fs.closeSync(fd);
 
-      const stat = fs.statSync(resolvedPath);
-      const chunkSha = crypto.createHash("sha256").update(buffer).digest("hex");
+        const stat = fs.statSync(resolvedPath);
+        const chunkSha = crypto.createHash("sha256").update(buffer).digest("hex");
 
-      return ok(JSON.stringify({
-        ok: true,
-        path: resolvedPath,
-        bytesWritten: buffer.length,
-        currentFileSize: stat.size,
-        sha256: chunkSha
-      }, null, 2));
+        return ok(JSON.stringify({
+          ok: true,
+          path: resolvedPath,
+          bytesWritten: buffer.length,
+          currentFileSize: stat.size,
+          sha256: chunkSha
+        }, null, 2));
+      });
     } catch (e) {
       return err("Binary chunk write failed: " + e.message);
     }
@@ -2186,7 +2222,7 @@ const tools = {
     try {
       if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter.");
       { const why = rt.commandPolicy(a.command); if (why) return err(why); }
-      const wantElevated = (a.elevated || ADMIN_MODE) && process.platform === "win32";
+      const wantElevated = (a.elevated || isAdminEnabled()) && process.platform === "win32";
       if (wantElevated && !(await checkIsAdminProcess())) {
         const timeoutMs = typeof a.timeout_ms === "number" && a.timeout_ms > 0 ? Math.min(a.timeout_ms, 600000) : 120000;
         return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, timeoutMs, true));
@@ -2195,7 +2231,7 @@ const tools = {
       return r.isError ? err(r.text) : ok(r.text);
     } catch (e) { return err(e.message); }
   },
-  start_process: async a => { try { if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter."); { const why = rt.commandPolicy(a.command); if (why) return err(why); } if (!((a.elevated || ADMIN_MODE) && process.platform === "win32" && !isProcAdminCached)) { const s = rt.startSession(a.command, { cwd: a.cwd, shell: a.shell, hardMs: a.max_runtime_ms || 3600000, interactive: true }); await rt.waitSession(s, Math.min(Math.max(Number(a.timeout_ms) || 5000, 0), 30000), { quietMs: 400 }); return ok(rt.statusLine(s) + "\n" + rt.takeUnread(s)); } const m = startManagedProcess(a.command, a.cwd, a.elevated); await sleep(Math.min(a.timeout_ms || 5000, 5000)); return ok(`PID ${m.pid} (Elevated: ${m.elevated})\nOutput:\n${formatManagedOutput(m)}`); } catch (e) { return err(e.message); } },
+  start_process: async a => { try { if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter."); { const why = rt.commandPolicy(a.command); if (why) return err(why); } if (!((a.elevated || isAdminEnabled()) && process.platform === "win32" && !isProcAdminCached)) { const s = rt.startSession(a.command, { cwd: a.cwd, shell: a.shell, hardMs: a.max_runtime_ms || 3600000, interactive: true }); await rt.waitSession(s, Math.min(Math.max(Number(a.timeout_ms) || 5000, 0), 30000), { quietMs: 400 }); return ok(rt.statusLine(s) + "\n" + rt.takeUnread(s)); } const m = startManagedProcess(a.command, a.cwd, a.elevated); await sleep(Math.min(a.timeout_ms || 5000, 5000)); return ok(`PID ${m.pid} (Elevated: ${m.elevated})\nOutput:\n${formatManagedOutput(m)}`); } catch (e) { return err(e.message); } },
   read_process_output: async a => { const s = rt.getSession(a.pid); if (s) return ok(await rt.readText(s, a)); const m = processes.get(a.pid); if (!m) return err(rt.noSuchPid(a.pid)); await sleep(Math.min(Math.max(Number(a.timeout_ms) || 5000, 0), 30000)); return ok(`[PID ${a.pid}]\n${formatManagedOutput(m)}`); },
   interact_with_process: async a => { const s = rt.getSession(a.pid); if (s) return ok(await rt.interact(s, a)); const m = processes.get(a.pid); if (!m) return err(rt.noSuchPid(a.pid)); const before = m.output; m.process.stdin?.write(a.input + "\n"); await sleep(Math.min(Math.max(Number(a.timeout_ms) || 5000, 0), 30000)); const delta = m.output.startsWith(before) ? m.output.slice(before.length) : m.output; return ok(formatManagedOutput(m, delta)); },
   force_terminate: async a => { const s = rt.getSession(a.pid); if (s) { rt.killSession(a.pid); await rt.waitSession(s, 3000); return ok("Terminated process tree " + a.pid + ": " + rt.statusLine(s)); } const m = processes.get(a.pid); if (!m) return err(rt.noSuchPid(a.pid)); rt.killProcessTree(m.process.pid); processes.delete(a.pid); return ok(`Terminated ${a.pid}`); },
@@ -2212,10 +2248,11 @@ const tools = {
     const r = await execAsync(process.platform === "win32" ? "tasklist /fo csv /nh" : "ps aux");
     return ok(r.stdout);
   },
-  kill_process: async a => { const pid = Number(a.pid); if (!Number.isSafeInteger(pid) || pid < 1) return err("pid must be a positive integer."); if (rt.protectedPid(pid)) return err("Refused: that is MCPilot's own process (server or watchdog)."); const r = process.platform === "win32" ? await ps(`$p = Get-Process -Id ${pid} -ErrorAction Stop; if (@('csrss','wininit','winlogon','lsass','smss','services','System','cloudflared') -contains $p.ProcessName) { throw ('Refused: protected process ' + $p.ProcessName) }; Stop-Process -Id ${pid} -Force`, 0, ADMIN_MODE) : (await execFileAsync("kill", ["-9", String(pid)])).stdout; return ok(r); },
+  kill_process: async a => { const pid = Number(a.pid); if (!Number.isSafeInteger(pid) || pid < 1) return err("pid must be a positive integer."); if (rt.protectedPid(pid)) return err("Refused: that is MCPilot's own process (server or watchdog)."); const r = process.platform === "win32" ? await ps(`$p = Get-Process -Id ${pid} -ErrorAction Stop; if (@('csrss','wininit','winlogon','lsass','smss','services','System','cloudflared') -contains $p.ProcessName) { throw ('Refused: protected process ' + $p.ProcessName) }; Stop-Process -Id ${pid} -Force`, 0, isAdminEnabled()) : (await execFileAsync("kill", ["-9", String(pid)])).stdout; return ok(r); },
 
   // ── SYSTEM ──
   system_info: async () => {
+    const activeAdmin = isAdminEnabled();
     if (rt.hasNativeHelper()) {
       try {
         const nat = await rt.runNative("system_info");
@@ -2231,13 +2268,13 @@ const tools = {
           uptime: (nat.uptimeHours ?? Math.round(os.uptime() / 3600)) + "h",
           user: nat.user || os.userInfo().username,
           homedir: os.homedir(),
-          adminModeEnabled: ADMIN_MODE,
+          adminModeEnabled: activeAdmin,
           processElevated: !!nat.elevated,
           engine: "rust-native"
         }, null, 2));
       } catch {}
     }
-    return ok(JSON.stringify({ platform: process.platform, arch: process.arch, hostname: os.hostname(), os: os.type() + " " + os.release(), cpus: os.cpus().length, cpuModel: os.cpus()[0]?.model, totalMemory: Math.round(os.totalmem() / 1073741824) + " GB", freeMemory: Math.round(os.freemem() / 1073741824) + " GB", uptime: Math.round(os.uptime() / 3600) + "h", user: os.userInfo().username, homedir: os.homedir(), adminModeEnabled: ADMIN_MODE, processElevated: !!isProcAdminCached }, null, 2));
+    return ok(JSON.stringify({ platform: process.platform, arch: process.arch, hostname: os.hostname(), os: os.type() + " " + os.release(), cpus: os.cpus().length, cpuModel: os.cpus()[0]?.model, totalMemory: Math.round(os.totalmem() / 1073741824) + " GB", freeMemory: Math.round(os.freemem() / 1073741824) + " GB", uptime: Math.round(os.uptime() / 3600) + "h", user: os.userInfo().username, homedir: os.homedir(), adminModeEnabled: activeAdmin, processElevated: !!isProcAdminCached }, null, 2));
   },
   network_info: async () => { const n = os.networkInterfaces(); const r = []; for (const [name, addrs] of Object.entries(n)) if (addrs) for (const a of addrs) r.push(`${name}: ${a.address} (${a.family})`); return ok(r.join("\n")); },
   clipboard_control: async a => {
@@ -2251,11 +2288,13 @@ const tools = {
       }
       if (action === "write") {
         if (typeof a.text !== "string") return err("text parameter is required for write action.");
-        if (rt.hasNativeHelper()) {
-          try { return ok(await rt.runNative("clipboard_write", { text: a.text })); } catch {}
-        }
-        await ps(`Set-Clipboard -Value '${escapePsString(a.text)}'`);
-        return ok("Clipboard updated");
+        return await rt.withLock("desktop", async () => {
+          if (rt.hasNativeHelper()) {
+            try { return ok(await rt.runNative("clipboard_write", { text: a.text })); } catch {}
+          }
+          await ps(`Set-Clipboard -Value '${escapePsString(a.text)}'`);
+          return ok("Clipboard updated");
+        });
       }
       return err(`Unknown action: ${action}. Use: read, write`);
     } catch (e) { return err(e.message); }
@@ -2452,21 +2491,23 @@ const tools = {
   app_control: async a => {
     try {
       const action = a.action || "launch";
-      if (action === "launch") { if (!a.path) return err("path is required."); const target = path.resolve(a.path); const elev = ((a.elevated || ADMIN_MODE) && !(await checkIsAdminProcess())) ? "-Verb RunAs" : ""; const r = await ps(`Start-Process -FilePath '${escapePsString(target)}' ${elev} -PassThru | Select-Object Id,ProcessName | Format-List`, 0, false); return ok(`Launched: ${target}\n${r}`); }
       if (action === "list") {
         if (rt.hasNativeHelper()) {
           try { const r = await rt.runNative("app_list"); return ok(r || "No apps with windows found"); } catch {}
         }
         const r = await ps(`Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Select-Object Id,ProcessName,MainWindowTitle | Format-Table -AutoSize | Out-String`); return ok(r || "No apps with windows found");
       }
-      if (["focus", "close"].includes(action)) {
-        if (!a.title) return err("title is required.");
-        if (rt.hasNativeHelper()) {
-          try { return ok(await rt.runNative("app_action", { action, title: String(a.title) })); } catch {}
+      return await rt.withLock("desktop", async () => {
+        if (action === "launch") { if (!a.path) return err("path is required."); const target = path.resolve(a.path); const elev = ((a.elevated || isAdminEnabled()) && !(await checkIsAdminProcess())) ? "-Verb RunAs" : ""; const r = await ps(`Start-Process -FilePath '${escapePsString(target)}' ${elev} -PassThru | Select-Object Id,ProcessName | Format-List`, 0, false); return ok(`Launched: ${target}\n${r}`); }
+        if (["focus", "close"].includes(action)) {
+          if (!a.title) return err("title is required.");
+          if (rt.hasNativeHelper()) {
+            try { return ok(await rt.runNative("app_action", { action, title: String(a.title) })); } catch {}
+          }
+          const title = escapePsString(a.title); const close = action === "close"; const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type 'using System;using System.Runtime.InteropServices;public class MCPilotWin32{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindowAsync(IntPtr h,int c);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}' }; $title='*${title}*'; $w=Get-Process|Where-Object{$_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -like $title}|Select-Object -First 1; if($w){${close ? "Stop-Process -Id $w.Id -Force; 'Closed'" : "[MCPilotWin32]::ShowWindowAsync($w.MainWindowHandle,9)|Out-Null; [MCPilotWin32]::SetForegroundWindow($w.MainWindowHandle)|Out-Null; 'Focused: ' + $w.MainWindowTitle"}}else{'Window not found'}`); return ok(r);
         }
-        const title = escapePsString(a.title); const close = action === "close"; const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type 'using System;using System.Runtime.InteropServices;public class MCPilotWin32{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindowAsync(IntPtr h,int c);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}' }; $title='*${title}*'; $w=Get-Process|Where-Object{$_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -like $title}|Select-Object -First 1; if($w){${close ? "Stop-Process -Id $w.Id -Force; 'Closed'" : "[MCPilotWin32]::ShowWindowAsync($w.MainWindowHandle,9)|Out-Null; [MCPilotWin32]::SetForegroundWindow($w.MainWindowHandle)|Out-Null; 'Focused: ' + $w.MainWindowTitle"}}else{'Window not found'}`); return ok(r);
-      }
-      return err(`Unknown action: ${action}. Use: launch, list, focus, close`);
+        return err(`Unknown action: ${action}. Use: launch, list, focus, close`);
+      });
     } catch (e) { return err(e.message); }
   },
   window_management: async a => {
@@ -2480,15 +2521,17 @@ const tools = {
       }
       if (["focus", "minimize", "maximize", "close"].includes(action)) {
         if (!a.title) return err("title is required.");
-        if (rt.hasNativeHelper()) {
-          try { return ok(await rt.runNative("window_action", { action, title: String(a.title) })); } catch {}
-        }
-        const title = escapePsString(a.title);
-        const past = action === "focus" ? "focused" : action === "close" ? "closed" : (action + "d");
-        const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type @"
+        return await rt.withLock("desktop", async () => {
+          if (rt.hasNativeHelper()) {
+            try { return ok(await rt.runNative("window_action", { action, title: String(a.title) })); } catch {}
+          }
+          const title = escapePsString(a.title);
+          const past = action === "focus" ? "focused" : action === "close" ? "closed" : (action + "d");
+          const r = await ps(`if (-not ('MCPilotWin32' -as [type])) { Add-Type @"
 using System;using System.Runtime.InteropServices;public class MCPilotWin32{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindowAsync(IntPtr h,int c);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}
 "@ }; $title='*${title}*'; $w=Get-Process|Where-Object{$_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -like $title}|Select-Object -First 1; if($w){ $h=$w.MainWindowHandle; ${action === "focus" ? '[MCPilotWin32]::ShowWindowAsync($h,9)|Out-Null; [MCPilotWin32]::SetForegroundWindow($h)' : action === "minimize" ? '[MCPilotWin32]::ShowWindowAsync($h,6)' : action === "maximize" ? '[MCPilotWin32]::ShowWindowAsync($h,3)' : '[MCPilotWin32]::PostMessage($h,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)'} | Out-Null; '${past}: ' + $w.MainWindowTitle }else{'Window not found'}`);
-        return ok(r);
+          return ok(r);
+        });
       }
       return err(`Unknown action: ${action}. Use: list, focus, minimize, maximize, close`);
     } catch (e) { return err(e.message); }
@@ -2496,20 +2539,22 @@ using System;using System.Runtime.InteropServices;public class MCPilotWin32{[Dll
   keyboard: async a => {
     try {
       const action = a.action || "type";
-      if (action === "type") {
-        if (rt.hasNativeHelper()) {
-          try { return ok(await rt.runNative("keyboard", { action: "type", text: String(a.text || "").slice(0, 10000) })); } catch {}
+      return await rt.withLock("desktop", async () => {
+        if (action === "type") {
+          if (rt.hasNativeHelper()) {
+            try { return ok(await rt.runNative("keyboard", { action: "type", text: String(a.text || "").slice(0, 10000) })); } catch {}
+          }
+          const text = String(a.text || "").slice(0, 10000).replace(/[+^%~(){}[\]]/g, "{$&}"); await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(text)}')`, 15000); return ok("Keyboard text sent.");
         }
-        const text = String(a.text || "").slice(0, 10000).replace(/[+^%~(){}[\]]/g, "{$&}"); await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(text)}')`, 15000); return ok("Keyboard text sent.");
-      }
-      if (action === "press") {
-        const keys = String(a.keys || ""); if (!keys || keys.length > 100 || /[\r\n]/.test(keys)) return err("keys must be a short single-line SendKeys sequence.");
-        if (rt.hasNativeHelper()) {
-          try { return ok(await rt.runNative("keyboard", { action: "press", keys })); } catch {}
+        if (action === "press") {
+          const keys = String(a.keys || ""); if (!keys || keys.length > 100 || /[\r\n]/.test(keys)) return err("keys must be a short single-line SendKeys sequence.");
+          if (rt.hasNativeHelper()) {
+            try { return ok(await rt.runNative("keyboard", { action: "press", keys })); } catch {}
+          }
+          await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(keys)}')`, 15000); return ok("Keyboard shortcut sent.");
         }
-        await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escapePsString(keys)}')`, 15000); return ok("Keyboard shortcut sent.");
-      }
-      return err(`Unknown action: ${action}. Use: type, press`);
+        return err(`Unknown action: ${action}. Use: type, press`);
+      });
     } catch (e) { return err(e.message); }
   },
   mouse: async a => {
@@ -2517,16 +2562,18 @@ using System;using System.Runtime.InteropServices;public class MCPilotWin32{[Dll
       const action = a.action || "click", x = Number(a.x) || 0, y = Number(a.y) || 0, button = a.button || "left";
       if (!Number.isInteger(x) || !Number.isInteger(y) || Math.abs(x) > 32768 || Math.abs(y) > 32768) return err("x and y must be integer screen coordinates within ±32768.");
       if (!["click", "move"].includes(action) || !["left", "right"].includes(button)) return err("Use action click or move, and button left or right.");
-      if (rt.hasNativeHelper()) {
-        try { return ok(await rt.runNative("mouse", { action, x, y, button })); } catch {}
-      }
-      const r = await ps(`if (-not ('MCPilotMouse' -as [type])) { Add-Type @"
+      return await rt.withLock("desktop", async () => {
+        if (rt.hasNativeHelper()) {
+          try { return ok(await rt.runNative("mouse", { action, x, y, button })); } catch {}
+        }
+        const r = await ps(`if (-not ('MCPilotMouse' -as [type])) { Add-Type @"
 using System;using System.Runtime.InteropServices;public class MCPilotMouse{
   [DllImport("user32.dll")]public static extern bool SetCursorPos(int x,int y);
   [DllImport("user32.dll")]public static extern void mouse_event(uint dwFlags,uint dx,uint dy,uint cButtons,UIntPtr dwExtraInfo);
 }
 "@ }; [MCPilotMouse]::SetCursorPos(${x},${y}) | Out-Null; ${action === "move" ? "" : (button === "right" ? "[MCPilotMouse]::mouse_event(0x08,0,0,0,[UIntPtr]::Zero);[MCPilotMouse]::mouse_event(0x10,0,0,0,[UIntPtr]::Zero);" : "[MCPilotMouse]::mouse_event(0x02,0,0,0,[UIntPtr]::Zero);[MCPilotMouse]::mouse_event(0x04,0,0,0,[UIntPtr]::Zero);")} '${action} at (${x},${y})'`);
-      return ok(r);
+        return ok(r);
+      });
     } catch (e) { return err(e.message); }
   },
   ui_tree: async a => { try { const title = escapePsString(a.window_title || ""); if (!title) return err("window_title is required."); const r = await ps(`$title='*${title}*'; Add-Type -AssemblyName UIAutomationClient; $root=[System.Windows.Automation.AutomationElement]::RootElement; $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,(New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window))); $win=$wins|Where-Object{try{$_.Current.Name -like $title}catch{$false}}|Select-Object -First 1; if(!$win){throw 'Window not found'}; $tree=$win.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)|Select-Object -First 500; $tree|ForEach-Object{try{"$($_.Current.ControlType.ProgrammaticName)|$($_.Current.Name)|$($_.Current.ClassName)"}catch{}}|Out-String`); return ok(r || "No elements found"); } catch (e) { return err(e.message); } },
@@ -2535,26 +2582,26 @@ using System;using System.Runtime.InteropServices;public class MCPilotMouse{
   ui_read: async a => { try { const title = escapePsString(a.window_title || ""); if (!title) return err("window_title is required."); const r = await ps(`$title='*${title}*'; Add-Type -AssemblyName UIAutomationClient; $root=[System.Windows.Automation.AutomationElement]::RootElement; $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,(New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window))); $win=$wins|Where-Object{try{$_.Current.Name -like $title}catch{$false}}|Select-Object -First 1; if(!$win){throw 'Window not found'}; $tree=$win.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition); $results=@(); foreach($e in $tree){try{$v=$e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern);$val=$v.Current.Value}catch{$val=''};if($val){try{$results+="$($e.Current.ControlType.ProgrammaticName)|$($e.Current.Name)|Value: $val"}catch{};if($results.Count -ge 300){break}}}; $results -join [Environment]::NewLine`); return ok(r || "No readable elements"); } catch (e) { return err(e.message); } },
 
   registry_get: async a => { try { if (!a.path) return err("path is required."); const r = await ps(`Get-ItemProperty -LiteralPath '${escapePsString(a.path)}' -ErrorAction SilentlyContinue | Select-Object * -ExcludeProperty PS* | Format-List | Out-String`); return ok(r || "Key not found or empty"); } catch (e) { return err(e.message); } },
-  registry_set: async a => { try { const type = String(a.type || "String"); if (!a.path || !a.name || a.value === undefined || !["String", "ExpandString", "Binary", "DWord", "MultiString", "QWord"].includes(type)) return err("path, name, value, and a supported registry type are required."); const p = escapePsString(a.path), n = escapePsString(a.name), v = escapePsString(a.value); const r = await ps(`New-Item -Path '${p}' -Force | Out-Null; New-ItemProperty -LiteralPath '${p}' -Name '${n}' -Value '${v}' -PropertyType ${type} -Force | Out-Null; 'Registry value saved.'`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
-  registry_delete: async a => { try { if (!a.path || !a.name) return err("path and name are required."); const r = await ps(`Remove-ItemProperty -LiteralPath '${escapePsString(a.path)}' -Name '${escapePsString(a.name)}' -ErrorAction Stop; 'Registry value deleted.'`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
+  registry_set: async a => { try { const type = String(a.type || "String"); if (!a.path || !a.name || a.value === undefined || !["String", "ExpandString", "Binary", "DWord", "MultiString", "QWord"].includes(type)) return err("path, name, value, and a supported registry type are required."); const p = escapePsString(a.path), n = escapePsString(a.name), v = escapePsString(a.value); const r = await ps(`New-Item -Path '${p}' -Force | Out-Null; New-ItemProperty -LiteralPath '${p}' -Name '${n}' -Value '${v}' -PropertyType ${type} -Force | Out-Null; 'Registry value saved.'`, 0, isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
+  registry_delete: async a => { try { if (!a.path || !a.name) return err("path and name are required."); const r = await ps(`Remove-ItemProperty -LiteralPath '${escapePsString(a.path)}' -Name '${escapePsString(a.name)}' -ErrorAction Stop; 'Registry value deleted.'`, 0, isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
   service_list: async a => { try { const name = a.name ? `-Name '${escapePsString(a.name)}'` : ""; const r = await ps(`Get-Service ${name} | Select-Object Name,DisplayName,Status,StartType | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-  service_start: async a => { try { if (!a.name) return err("name is required."); const r = await ps(`Start-Service -Name '${escapePsString(a.name)}' -PassThru | Select-Object Name,Status | Format-List`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
-  service_stop: async a => { try { if (!a.name) return err("name is required."); const r = await ps(`Stop-Service -Name '${escapePsString(a.name)}' -PassThru -Force | Select-Object Name,Status | Format-List`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
+  service_start: async a => { try { if (!a.name) return err("name is required."); const r = await ps(`Start-Service -Name '${escapePsString(a.name)}' -PassThru | Select-Object Name,Status | Format-List`, 0, isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
+  service_stop: async a => { try { if (!a.name) return err("name is required."); const r = await ps(`Stop-Service -Name '${escapePsString(a.name)}' -PassThru -Force | Select-Object Name,Status | Format-List`, 0, isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
   env_get: async a => { try { const scope = String(a.scope || "User"); if (!["Process", "User", "Machine"].includes(scope)) return err("scope must be Process, User, or Machine."); if (a.name) { const r = await ps(`[Environment]::GetEnvironmentVariable('${escapePsString(a.name)}','${scope}')`); return ok(`${a.name}=${r || "(not set)"}`); } const r = await ps(`[Environment]::GetEnvironmentVariables('${scope}') | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-  env_set: async a => { try { const scope = String(a.scope || "User"); if (!a.name || !["Process", "User", "Machine"].includes(scope)) return err("name is required and scope must be Process, User, or Machine."); const r = await ps(`[Environment]::SetEnvironmentVariable('${escapePsString(a.name)}','${escapePsString(a.value)}','${scope}'); 'Environment variable saved.'`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
+  env_set: async a => { try { const scope = String(a.scope || "User"); if (!a.name || !["Process", "User", "Machine"].includes(scope)) return err("name is required and scope must be Process, User, or Machine."); const r = await ps(`[Environment]::SetEnvironmentVariable('${escapePsString(a.name)}','${escapePsString(a.value)}','${scope}'); 'Environment variable saved.'`, 0, isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
   scheduled_task_list: async a => { try { const name = a.task_name ? `-TaskName '${escapePsString(a.task_name)}'` : ""; const r = await ps(`Get-ScheduledTask ${name} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-  scheduled_task_create: async a => { try { const trigger = String(a.trigger || "logon").toLowerCase(); const triggerExpression = trigger === "startup" ? "New-ScheduledTaskTrigger -AtStartup" : trigger === "daily" ? "New-ScheduledTaskTrigger -Daily -At 9am" : trigger === "logon" ? "New-ScheduledTaskTrigger -AtLogOn" : ""; if (!a.name || !a.command || !triggerExpression) return err("name and command are required; trigger must be logon, startup, or daily."); const r = await ps(`$a=New-ScheduledTaskAction -Execute '${escapePsString(a.command)}'; $t=${triggerExpression}; Register-ScheduledTask -TaskName '${escapePsString(a.name)}' -Action $a -Trigger $t -Force | Select-Object TaskName,State`, 0, ADMIN_MODE); return ok(r); } catch (e) { return err(e.message); } },
+  scheduled_task_create: async a => { try { const trigger = String(a.trigger || "logon").toLowerCase(); const triggerExpression = trigger === "startup" ? "New-ScheduledTaskTrigger -AtStartup" : trigger === "daily" ? "New-ScheduledTaskTrigger -Daily -At 9am" : trigger === "logon" ? "New-ScheduledTaskTrigger -AtLogOn" : ""; if (!a.name || !a.command || !triggerExpression) return err("name and command are required; trigger must be logon, startup, or daily."); const r = await ps(`$a=New-ScheduledTaskAction -Execute '${escapePsString(a.command)}'; $t=${triggerExpression}; Register-ScheduledTask -TaskName '${escapePsString(a.name)}' -Action $a -Trigger $t -Force | Select-Object TaskName,State`, 0, isAdminEnabled()); return ok(r); } catch (e) { return err(e.message); } },
   installed_apps: async () => { try { const r = await ps(`Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName} | Select-Object DisplayName,DisplayVersion,Publisher | Sort-Object DisplayName | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   battery_info: async () => { try { const r = await ps(`Get-CimInstance -ClassName Win32_Battery | Select-Object EstimatedChargeRemaining,BatteryStatus,EstimatedRunTime | Format-List | Out-String`); return ok(r || "No battery found"); } catch (e) { return err(e.message); } },
   display_info: async () => { try { if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("display_info")); } catch {} } const r = await ps(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {"$($_.DeviceName): $($_.Bounds.Width)x$($_.Bounds.Height) at ($($_.Bounds.X),$($_.Bounds.Y)) Primary=$($_.Primary)"} | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   network_connections: async () => { try { const r = await ps(`Get-NetTCPConnection -State Established | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,OwningProcess | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   wifi_list: async () => { try { const r = await ps(`netsh wlan show networks mode=Bssid | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   bluetooth_list: async () => { try { const r = await ps(`Get-PnpDevice -Class Bluetooth | Select-Object FriendlyName,Status,InstanceId | Format-Table -AutoSize | Out-String`); return ok(r || "No Bluetooth devices found"); } catch (e) { return err(e.message); } },
-  taskbar_control: async a => { try { const action = a.action || "show"; if (!["show", "hide"].includes(action)) return err("action must be show or hide."); if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("taskbar", { action })); } catch {} } const sw = action === "show" ? 5 : 0; const r = await ps(`if (-not ('MCPilotTaskbar' -as [type])) { Add-Type @"
+  taskbar_control: async a => { try { const action = a.action || "show"; if (!["show", "hide"].includes(action)) return err("action must be show or hide."); return await rt.withLock("desktop", async () => { if (rt.hasNativeHelper()) { try { return ok(await rt.runNative("taskbar", { action })); } catch {} } const sw = action === "show" ? 5 : 0; const r = await ps(`if (-not ('MCPilotTaskbar' -as [type])) { Add-Type @"
 using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[DllImport("user32.dll",CharSet=CharSet.Auto)]public static extern IntPtr FindWindow(string cls,string wnd);[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);}
-"@ }; $h=[MCPilotTaskbar]::FindWindow("Shell_TrayWnd",$null); if($h -ne [IntPtr]::Zero){[MCPilotTaskbar]::ShowWindow($h,${sw})|Out-Null; "Taskbar ${action}"}else{"Taskbar window handle not found"}`); return ok(r); } catch (e) { return err(e.message); } },
+"@ }; $h=[MCPilotTaskbar]::FindWindow("Shell_TrayWnd",$null); if($h -ne [IntPtr]::Zero){[MCPilotTaskbar]::ShowWindow($h,${sw})|Out-Null; "Taskbar ${action}"}else{"Taskbar window handle not found"}`); return ok(r); }); } catch (e) { return err(e.message); } },
   desktop_icons: async () => { try { const r = await ps(`Get-ChildItem ([Environment]::GetFolderPath("Desktop")) | Select-Object Name,LastWriteTime | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
-  launch_process: async a => { try { if (!a.command) return err("command is required."); const needRunAs = (a.elevated || ADMIN_MODE) && !(await checkIsAdminProcess()); const elev = needRunAs ? "-Verb RunAs" : ""; const style = ["Hidden", "Normal", "Minimized", "Maximized"].includes(a.window_style) ? a.window_style : "Hidden"; const r = await ps(`Start-Process '${escapePsString(a.command)}' ${a.args ? "-ArgumentList '" + escapePsString(a.args) + "'" : ""} -WindowStyle ${style} ${elev} -PassThru | Select-Object Id | Format-List`, 0, false); return ok(r); } catch (e) { return err(e.message); } },
+  launch_process: async a => { try { if (!a.command) return err("command is required."); const needRunAs = (a.elevated || isAdminEnabled()) && !(await checkIsAdminProcess()); const elev = needRunAs ? "-Verb RunAs" : ""; const style = ["Hidden", "Normal", "Minimized", "Maximized"].includes(a.window_style) ? a.window_style : "Hidden"; const r = await ps(`Start-Process '${escapePsString(a.command)}' ${a.args ? "-ArgumentList '" + escapePsString(a.args) + "'" : ""} -WindowStyle ${style} ${elev} -PassThru | Select-Object Id | Format-List`, 0, false); return ok(r); } catch (e) { return err(e.message); } },
   shell_execute: async a => tools.launch_process(a),
   disk_usage: async a => { try { const drive = String(a.path || a.drive || "C")[0]; if (!/^[A-Za-z]$/.test(drive)) return err("path or drive must begin with a valid drive letter."); const r = await ps(`Get-PSDrive -Name '${drive}' | Select-Object @{N='Used_GB';E={[math]::Round($_.Used/1GB,1)}},@{N='Free_GB';E={[math]::Round($_.Free/1GB,1)}},@{N='Total_GB';E={[math]::Round(($_.Used+$_.Free)/1GB,1)}} | Format-List | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
   startup_items: async () => { try { const r = await ps(`Get-CimInstance Win32_StartupCommand | Select-Object Name,Command,Location | Format-Table -AutoSize | Out-String`); return ok(r); } catch (e) { return err(e.message); } },
@@ -2563,7 +2610,7 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
     try {
       if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter.");
       { const why = rt.commandPolicy(a.command); if (why) return err(why); }
-      const wantElevated = (a.elevated || ADMIN_MODE) && process.platform === "win32";
+      const wantElevated = (a.elevated || isAdminEnabled()) && process.platform === "win32";
       if (wantElevated && !(await checkIsAdminProcess())) return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, a.timeout_ms || 0, true));
       const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: "powershell", hardMs: a.timeout_ms, softMs: a.soft_timeout_ms });
       return r.isError ? err(r.text) : ok(r.text);
@@ -2641,7 +2688,7 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
     const openPorts = results.filter(r => r.open).map(r => r.port);
     return ok(`Open ports on ${target}: ${openPorts.length ? openPorts.join(", ") : "none"}\n\nScanned: ${ports.join(", ")}`);
   },
-  kill_port: async a => { const port = Number(a.port); if (!Number.isInteger(port) || port < 1 || port > 65535) return err("port must be an integer from 1 to 65535."); if ([7878, 27878, 20241].includes(port)) return err("Refused: that port belongs to MCPilot or its tunnel."); const r = await ps(`$owners=Get-NetTCPConnection -LocalPort ${port} -ErrorAction SilentlyContinue|Select-Object -ExpandProperty OwningProcess -Unique; if($owners){$owners|ForEach-Object{Stop-Process -Id $_ -Force -ErrorAction Stop};'Stopped process(es) on port ${port}'}else{'No process is listening on port ${port}.'}`, 0, ADMIN_MODE); return ok(r); },
+  kill_port: async a => { const port = Number(a.port); if (!Number.isInteger(port) || port < 1 || port > 65535) return err("port must be an integer from 1 to 65535."); if ([7878, 27878, 20241].includes(port)) return err("Refused: that port belongs to MCPilot or its tunnel."); const r = await ps(`$owners=Get-NetTCPConnection -LocalPort ${port} -ErrorAction SilentlyContinue|Select-Object -ExpandProperty OwningProcess -Unique; if($owners){$owners|ForEach-Object{Stop-Process -Id $_ -Force -ErrorAction Stop};'Stopped process(es) on port ${port}'}else{'No process is listening on port ${port}.'}`, 0, isAdminEnabled()); return ok(r); },
   get_mcpilot_logs: async a => {
     try {
       const lineCount = Math.min(5000, Math.max(1, Number(a.lines) || 100));
@@ -2911,7 +2958,8 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
         serverPid: process.pid,
         activeHttpPort: ACTIVE_HTTP_PORT,
         processElevated: await checkIsAdminProcess(),
-        adminModeEnabled: ADMIN_MODE,
+        adminModeEnabled: isAdminEnabled(),
+        adminSessionsActive: adminEnabledSessions.size,
         adminPasswordRequired: hasAdminPasswordConfigured(),
         nativeAccelerated: rt.hasNativeHelper(),
         publicHosts: Array.from(PUBLIC_ALLOWED_HOSTS),
@@ -2962,7 +3010,8 @@ using System;using System.Runtime.InteropServices;public class MCPilotTaskbar{[D
         freeRamMB: Math.round(os.freemem() / 1048576),
         totalRamMB: Math.round(os.totalmem() / 1048576),
         processElevated: await checkIsAdminProcess(),
-        adminModeEnabled: ADMIN_MODE,
+        adminModeEnabled: isAdminEnabled(),
+        adminSessionsActive: adminEnabledSessions.size,
         adminPasswordRequired: hasAdminPasswordConfigured(),
         nativeAccelerated: rt.hasNativeHelper(),
         toolchains: found
@@ -4157,7 +4206,8 @@ function startHttpServer(port) {
           build: rt.BUILD,
           ...(isLoopback(clientIp) ? { stats: rt.stats() } : {}),
           memoryMb: process.memoryUsage().rss / (1024 * 1024),
-          adminModeEnabled: ADMIN_MODE,
+          adminModeEnabled: isAdminEnabled(resolveAdminSessionKey(req, suppliedSessionId)),
+          adminSessionsActive: adminEnabledSessions.size,
           adminPasswordRequired: hasAdminPasswordConfigured(),
           nativeAccelerated: rt.hasNativeHelper(),
           canStopServices: isLoopback(req.socket?.remoteAddress) && isLoopbackHost(req.headers.host),
@@ -4572,9 +4622,10 @@ function startHttpServer(port) {
         const callStart = Date.now();
         const routeTransport = req.headers["cf-connecting-ip"] ? "tunnel" : (isLoopback(clientIp) ? "local" : "lan");
         const liveId = isCanary ? 0 : beginLiveTransfer(toolName, routeTransport);
+        const adminSessionKey = resolveAdminSessionKey(req, suppliedSessionId);
         let result;
         try {
-          result = await rt.withContext({ maxResultChars, unlimited: reqArgs.unlimited === true, clientIp, transport: "http" }, async () => rt.capResult(await handler(reqArgs)));
+          result = await rt.withContext({ maxResultChars, unlimited: reqArgs.unlimited === true, clientIp, transport: "http", adminSessionKey }, async () => rt.capResult(await handler(reqArgs)));
         } catch (error) {
           result = { isError: true, content: [{ type: "text", text: error.message || "Tool execution failed." }] };
         }
@@ -4625,8 +4676,9 @@ function startHttpServer(port) {
           rt.audit({ ev: "call", ...auditRec });
           liveId = beginLiveTransfer(calledName, routeTransport);
         }
+        const adminSessionKey = resolveAdminSessionKey(req, suppliedSessionId);
         const callStart = Date.now();
-        const resp = await rt.withContext({ ...rpcContextBase, sse: canSse, maxResultChars, unlimited: rpcArgs.unlimited === true, clientIp, transport: "http" }, () => handleRpc(method, rpcItem.params || {}, rpcItem.id));
+        const resp = await rt.withContext({ ...rpcContextBase, sse: canSse, maxResultChars, unlimited: rpcArgs.unlimited === true, clientIp, transport: "http", adminSessionKey }, () => handleRpc(method, rpcItem.params || {}, rpcItem.id));
         if (method === "tools/call") {
           const okRpc = !(resp && (resp.error || (resp.result && resp.result.isError)));
           const rpcText = resp && resp.result && resp.result.content && resp.result.content[0] ? String(resp.result.content[0].text || "") : "";
@@ -4739,7 +4791,7 @@ if (args.includes("--self-check")) {
     if (!line.trim()) return;
     try {
       const rpc = JSON.parse(line);
-      const response = await rt.withContext({ clientIp: "127.0.0.1", transport: "stdio" }, () => handleRpc(rpc.method, rpc.params || {}, rpc.id));
+      const response = await rt.withContext({ clientIp: "127.0.0.1", transport: "stdio", adminSessionKey: "stdio" }, () => handleRpc(rpc.method, rpc.params || {}, rpc.id));
       if (response) {
         process.stdout.write(JSON.stringify(response) + "\n");
       }
