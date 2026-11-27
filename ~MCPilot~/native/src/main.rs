@@ -44,14 +44,18 @@ const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
 const TOKEN_DUPLICATE: u32 = 0x0002;
+const TOKEN_IMPERSONATE: u32 = 0x0004;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
 const TOKEN_GROUPS_CLASS: u32 = 2;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
 const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
-const DISABLE_MAX_PRIVILEGE: u32 = 0x0001;
+const SAFER_SCOPEID_MACHINE: u32 = 1;
+const SAFER_LEVELID_NORMALUSER: u32 = 0x20000;
+const SAFER_LEVEL_OPEN: u32 = 1;
 const SE_GROUP_ENABLED: u32 = 0x00000004;
 const SE_GROUP_INTEGRITY: u32 = 0x00000020;
+const SE_GROUP_INTEGRITY_ENABLED: u32 = 0x00000040;
 const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 const CREATE_SUSPENDED: u32 = 0x00000004;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x00000400;
@@ -313,17 +317,21 @@ extern "system" {
     fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> BOOL;
     fn GetSidSubAuthorityCount(pSid: *mut c_void) -> *mut u8;
     fn GetSidSubAuthority(pSid: *mut c_void, nSubAuthority: u32) -> *mut u32;
-    fn CreateRestrictedToken(
-        ExistingTokenHandle: HANDLE,
-        Flags: u32,
-        DisableSidCount: u32,
-        SidsToDisable: *const SID_AND_ATTRIBUTES,
-        DeletePrivilegeCount: u32,
-        PrivilegesToDelete: *const c_void,
-        RestrictedSidCount: u32,
-        SidsToRestrict: *const SID_AND_ATTRIBUTES,
-        NewTokenHandle: *mut HANDLE,
+    fn SaferCreateLevel(
+        dwScopeId: u32,
+        dwLevelId: u32,
+        OpenFlags: u32,
+        pLevelHandle: *mut HANDLE,
+        lpReserved: *mut c_void,
     ) -> BOOL;
+    fn SaferComputeTokenFromLevel(
+        LevelHandle: HANDLE,
+        InAccessToken: HANDLE,
+        OutAccessToken: *mut HANDLE,
+        dwFlags: u32,
+        lpReserved: *mut c_void,
+    ) -> BOOL;
+    fn SaferCloseLevel(hLevelHandle: HANDLE) -> BOOL;
     fn SetTokenInformation(
         TokenHandle: HANDLE,
         TokenInformationClass: u32,
@@ -717,13 +725,8 @@ impl Drop for SidGuard {
     }
 }
 
-fn is_process_elevated() -> bool {
+fn raw_token_is_elevated(token: HANDLE) -> bool {
     unsafe {
-        let mut token: HANDLE = 0;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let _tg = HandleGuard(token);
         let mut elevated: u32 = 0;
         let mut ret_len: u32 = 0;
         let ok = GetTokenInformation(
@@ -734,6 +737,23 @@ fn is_process_elevated() -> bool {
             &mut ret_len,
         );
         ok != 0 && elevated != 0
+    }
+}
+
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let _tg = HandleGuard(token);
+        let raw = raw_token_is_elevated(token);
+        if !raw {
+            return false;
+        }
+        let rid = get_token_integrity_rid(token).unwrap_or(0);
+        let admin_sid = token_has_enabled_admin_sid(token);
+        admin_sid || rid >= 0x3000
     }
 }
 
@@ -794,17 +814,19 @@ fn token_has_enabled_admin_sid(token: HANDLE) -> bool {
 
 fn elevation_info_json() -> Json {
     let mut m = BTreeMap::new();
-    let elevated = is_process_elevated();
     let mut rid: Option<u32> = None;
     let mut admin_sid_enabled = false;
+    let mut raw_elevated = false;
     unsafe {
         let mut token: HANDLE = 0;
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
             let _tg = HandleGuard(token);
+            raw_elevated = raw_token_is_elevated(token);
             rid = get_token_integrity_rid(token);
             admin_sid_enabled = token_has_enabled_admin_sid(token);
         }
     }
+    let elevated = raw_elevated && (admin_sid_enabled || rid.unwrap_or(0) >= 0x3000);
     let level = match rid {
         Some(r) if r >= 0x4000 => "system",
         Some(r) if r >= 0x3000 => "high",
@@ -849,17 +871,10 @@ fn run_deelevated(exe: &str, extra_args: &[String]) -> Result<i32, String> {
     }
     unsafe {
         let mut h_self: HANDLE = 0;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut h_self) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut h_self) == 0 {
             return Err(format!("OpenProcessToken failed (err={})", GetLastError()));
         }
         let _g_self = HandleGuard(h_self);
-
-        let nt_auth = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 5] };
-        let mut admin_sid: *mut c_void = null_mut();
-        if AllocateAndInitializeSid(&nt_auth, 2, 32, 544, 0, 0, 0, 0, 0, 0, &mut admin_sid) == 0 || admin_sid.is_null() {
-            return Err(format!("AllocateAndInitializeSid(Admins) failed (err={})", GetLastError()));
-        }
-        let _g_adm = SidGuard(admin_sid);
 
         let il_auth = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 16] };
         let mut medium_sid: *mut c_void = null_mut();
@@ -868,25 +883,21 @@ fn run_deelevated(exe: &str, extra_args: &[String]) -> Result<i32, String> {
         }
         let _g_med = SidGuard(medium_sid);
 
-        let disable_sids = [SID_AND_ATTRIBUTES { Sid: admin_sid, Attributes: 0 }];
+        let mut h_safer_level: HANDLE = 0;
+        if SaferCreateLevel(SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &mut h_safer_level, null_mut()) == 0 || h_safer_level == 0 {
+            return Err(format!("SaferCreateLevel failed (err={})", GetLastError()));
+        }
         let mut h_restricted: HANDLE = 0;
-        if CreateRestrictedToken(
-            h_self,
-            DISABLE_MAX_PRIVILEGE,
-            1,
-            disable_sids.as_ptr(),
-            0,
-            null(),
-            0,
-            null(),
-            &mut h_restricted,
-        ) == 0 || h_restricted == 0 {
-            return Err(format!("CreateRestrictedToken failed (err={})", GetLastError()));
+        let safer_ok = SaferComputeTokenFromLevel(h_safer_level, h_self, &mut h_restricted, 0, null_mut());
+        let safer_err = if safer_ok == 0 { GetLastError() } else { 0 };
+        SaferCloseLevel(h_safer_level);
+        if safer_ok == 0 || h_restricted == 0 {
+            return Err(format!("SaferComputeTokenFromLevel failed (err={})", safer_err));
         }
         let _g_rest = HandleGuard(h_restricted);
 
         let tml = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES { Sid: medium_sid, Attributes: SE_GROUP_INTEGRITY },
+            Label: SID_AND_ATTRIBUTES { Sid: medium_sid, Attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED },
         };
         let tml_size = size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(medium_sid);
         if SetTokenInformation(h_restricted, TOKEN_INTEGRITY_LEVEL_CLASS, &tml as *const TOKEN_MANDATORY_LABEL as *const c_void, tml_size) == 0 {
@@ -906,18 +917,22 @@ fn run_deelevated(exe: &str, extra_args: &[String]) -> Result<i32, String> {
             cmd_parts.push(quote_win_arg(a));
         }
         let cmdline_str = cmd_parts.join(" ");
-        let app_w = to_wide(exe);
+        let has_path_sep = exe.contains('\\') || exe.contains('/');
+        let app_w = if has_path_sep { Some(to_wide(exe)) } else { None };
+        let app_ptr = app_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null());
         let mut cmd_w = to_wide(&cmdline_str);
+        let mut desk_w = to_wide("winsta0\\default");
 
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = desk_w.as_mut_ptr();
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE as u16;
 
         let mut pi: PROCESS_INFORMATION = zeroed();
         let ok = CreateProcessAsUserW(
             h_restricted,
-            app_w.as_ptr(),
+            app_ptr,
             cmd_w.as_mut_ptr(),
             null_mut(),
             null_mut(),
@@ -938,7 +953,7 @@ fn run_deelevated(exe: &str, extra_args: &[String]) -> Result<i32, String> {
             AssignProcessToJobObject(h_job, pi.hProcess);
         }
         ResumeThread(pi.hThread);
-        println!("__DEELEVATED_PID__:{}", pi.dwProcessId);
+        let _ = writeln!(io::stdout(), "__DEELEVATED_PID__:{}", pi.dwProcessId);
         let _ = io::stdout().flush();
 
         WaitForSingleObject(pi.hProcess, INFINITE_WAIT);

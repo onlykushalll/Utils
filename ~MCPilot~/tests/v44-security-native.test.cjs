@@ -347,6 +347,9 @@ test("Stdio transport enforces toggle_admin_mode password gate", async () => {
   const child = spawn(process.execPath, [path.join(ROOT, "mcpilot.cjs")], {
     env: {
       ...process.env,
+      MCPILOT_TOKEN: KEY,
+      MCPILOT_HOME: path.join(TMP, "stdio-home"),
+      MCPILOT_POLICY_FILE: path.join(TMP, "policy.json"),
       MCPILOT_ADMIN_HASH_FILE: HASH_FILE,
       MCPILOT_LOG_DIR: path.join(TMP, "stdio-logs")
     },
@@ -575,5 +578,119 @@ test("Strict Admin Mode gate, banned offensive commands, idle auto-relock & nati
     assert.match(gatedAgain.content, /ADMIN_MODE_REQUIRED/);
   } finally {
     idleServer.kill();
+  }
+});
+
+test("End-to-end Watchdog Broker: de-elevated MCPilot, password unlock, elevated execution, & immediate lock", async () => {
+  const { execFileSync } = require("child_process");
+  const nativeBin = path.join(ROOT, "bin", "mcpilot-native.exe");
+  const hostElev = fs.existsSync(nativeBin)
+    ? JSON.parse(execFileSync(nativeBin, ["--elevation-info"], { windowsHide: true, encoding: "utf8" }).trim())
+    : { elevated: false };
+
+  const wdPort = await getFreePort();
+  const mcpPort = await getFreePort();
+  const wdLogs = path.join(TMP, "wd-broker-logs");
+  const wdHome = path.join(TMP, "wd-broker-home");
+  fs.mkdirSync(wdLogs, { recursive: true });
+  fs.mkdirSync(wdHome, { recursive: true });
+
+  const wdProc = spawn(process.execPath, [path.join(ROOT, "watchdog.cjs")], {
+    cwd: ROOT,
+    stdio: "ignore",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      MCPILOT_TOKEN: KEY,
+      MCPILOT_PORT: String(mcpPort),
+      MCPILOT_WATCHDOG_PORT: String(wdPort),
+      MCPILOT_LOG_DIR: wdLogs,
+      MCPILOT_HOME: wdHome,
+      USERPROFILE: wdHome,
+      MCPILOT_ADMIN_HASH_FILE: HASH_FILE,
+      MCPILOT_CF_EXE: path.join(TMP, "disabled-cf.exe"),
+      MCPILOT_SUPERVISE_MS: "500",
+      MCPILOT_FORCE_DEELEVATE: "1"
+    }
+  });
+
+  try {
+    const wdBase = `http://127.0.0.1:${wdPort}`;
+    const mcpBase = `http://127.0.0.1:${mcpPort}`;
+    let wdStatus = null;
+    for (let i = 0; i < 60; i++) {
+      try {
+        const s = await (await fetch(wdBase + "/status", { headers: AUTH })).json();
+        if (s && s.mcpilotHealthy && (await fetch(mcpBase + "/health")).ok) {
+          wdStatus = s;
+          break;
+        }
+      } catch {}
+      await sleep(250);
+    }
+    assert.ok(wdStatus && wdStatus.mcpilotHealthy, "Broker watchdog & de-elevated server became healthy");
+    assert.equal(wdStatus.deelevatedChildren, true, "Watchdog must spawn MCPilot via --run-deelevated");
+    assert.equal(wdStatus.elevated, !!hostElev.elevated);
+    assert.equal(wdStatus.activeAdminLeases, 0);
+
+    const callBroker = (tool, args = {}) => fetch(mcpBase + "/api/call", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...AUTH, "X-AI-Client": "broker-e2e" },
+      body: JSON.stringify({ tool, args })
+    }).then(r => r.json());
+
+    const lockedStatus = JSON.parse((await callBroker("check_admin_status")).content);
+    assert.equal(lockedStatus.deelevated, true);
+    assert.equal(lockedStatus.integrityLevel, "medium");
+    assert.equal(lockedStatus.isProcessAdmin, false);
+    assert.equal(lockedStatus.adminModeEnabled, false);
+    assert.equal(lockedStatus.brokerElevated, !!hostElev.elevated);
+
+    const normCheck = await callBroker("execute_command", {
+      command: "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"
+    });
+    assert.equal(normCheck.ok, true, normCheck.content);
+    assert.equal(String(normCheck.content).trim().toLowerCase(), "false", "Normal execute_command MUST NOT run as Administrator");
+
+    const blockedElev = await callBroker("execute_command", { command: "Write-Output blocked", elevated: true });
+    assert.equal(blockedElev.isError, true);
+    assert.match(String(blockedElev.content), /ADMIN_MODE_REQUIRED/);
+
+    const badPass = await callBroker("toggle_admin_mode", { enable: true, password: "wrong-password" });
+    assert.equal(badPass.isError, true);
+
+    const unlocked = await callBroker("toggle_admin_mode", { enable: true, password: ADMIN_PASS });
+    assert.equal(unlocked.ok, true, unlocked.content);
+
+    const unlockedStatus = JSON.parse((await callBroker("check_admin_status")).content);
+    assert.equal(unlockedStatus.adminModeEnabled, true);
+
+    if (hostElev.elevated) {
+      const wdAfterUnlock = await (await fetch(wdBase + "/status", { headers: AUTH })).json();
+      assert.ok(wdAfterUnlock.activeAdminLeases >= 1, "Watchdog broker must hold active admin lease");
+
+      const elevExec = await callBroker("execute_command", {
+        command: "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+        elevated: true
+      });
+      assert.equal(elevExec.ok, true, elevExec.content);
+      assert.equal(String(elevExec.content).trim().toLowerCase(), "true", "Unlocked elevated execute_command MUST run as Administrator via broker");
+    }
+
+    const relocked = await callBroker("toggle_admin_mode", { enable: false });
+    assert.equal(relocked.ok, true, relocked.content);
+
+    const wdAfterLock = await (await fetch(wdBase + "/status", { headers: AUTH })).json();
+    assert.equal(wdAfterLock.activeAdminLeases, 0, "Locking must revoke Watchdog broker leases immediately");
+
+    const blockedAgain = await callBroker("execute_command", { command: "Write-Output blocked-again", elevated: true });
+    assert.equal(blockedAgain.isError, true);
+    assert.match(String(blockedAgain.content), /ADMIN_MODE_REQUIRED/);
+  } finally {
+    try { await fetch(`http://127.0.0.1:${wdPort}/stop`, { method: "POST", headers: AUTH }); } catch {}
+    await sleep(900);
+    if (wdProc.exitCode === null) {
+      try { execFileSync("taskkill.exe", ["/PID", String(wdProc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
+    }
   }
 });

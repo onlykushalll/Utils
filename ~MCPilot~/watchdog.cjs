@@ -638,7 +638,7 @@ function spawnManagedExe(exePath, args, opts = {}) {
   const child = spawn(NATIVE_EXE, ["--run-deelevated", exePath, ...args], {
     cwd: opts.cwd || BASE_DIR,
     env: opts.env || process.env,
-    detached: false,
+    detached: true,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true
   });
