@@ -81,8 +81,14 @@
         <div class="stage-status-bar">
           <span class="stage-indicator" id="activitySummary">
             <i class="idle-pulse" id="activityDot"></i>
-            <span id="activityText">Tunnel ready · Waiting for real tool calls</span>
+            <span id="activityText">Tunnel ready · Idle (dots appear only during real tool calls)</span>
           </span>
+          <div class="stage-legend" aria-label="Traffic color key">
+            <span class="leg-item"><i class="leg-dot is-req"></i>Request In</span>
+            <span class="leg-item"><i class="leg-dot is-ok"></i>OK Return</span>
+            <span class="leg-item"><i class="leg-dot is-err"></i>Failed (Red)</span>
+            <span class="leg-item"><i class="leg-dot is-run"></i>Running</span>
+          </div>
           <span class="stage-clock" id="lastProbeTime">Last probe: --</span>
         </div>
       </div>
@@ -91,7 +97,7 @@
         <div class="metric-cell">
           <span class="metric-label">PROCESS UPTIME</span>
           <strong class="metric-value" id="uptimeValue">—</strong>
-          <small class="metric-foot">Live 1s host timer</small>
+          <small class="metric-foot" id="runtimeFoot">Live 1s host timer</small>
         </div>
         <div class="metric-cell">
           <span class="metric-label">EDGE / PROBE RTT</span>
@@ -106,8 +112,13 @@
         <div class="metric-cell">
           <span class="metric-label">TOOL TRANSFERS</span>
           <strong class="metric-value" id="transfersMetric">0</strong>
-          <small class="metric-foot" id="activeCallsMetric">0 active in flight</small>
+          <small class="metric-foot" id="activeCallsMetric">0 ok · 0 err · 0 in flight</small>
         </div>
+      </div>
+      <div class="telemetry-substrip" id="telemetrySubstrip">
+        <span class="sub-chip" id="routeSplitChip">Traffic: 0 tunnel · 0 local</span>
+        <span class="sub-chip" id="avgLatencyChip">Avg tool time: —</span>
+        <span class="sub-chip" id="hostWorkersChip" hidden>Workers: —</span>
       </div>
     </section>
 
@@ -118,7 +129,15 @@
             <p class="eyebrow">ACTUAL TRAFFIC ONLY</p>
             <h2>Live Tool Transfers</h2>
           </div>
-          <span class="head-chip" id="toolsBadge">-- tools registered</span>
+          <div class="feed-tools">
+            <div class="filter-pills" id="feedFilters" role="group" aria-label="Filter transfers">
+              <button class="filter-btn is-active" data-filter="all" type="button">All</button>
+              <button class="filter-btn" data-filter="ok" type="button">OK</button>
+              <button class="filter-btn" data-filter="error" type="button">Failed</button>
+              <button class="filter-btn" data-filter="tunnel" type="button">Tunnel</button>
+            </div>
+            <span class="head-chip" id="toolsBadge">-- tools</span>
+          </div>
         </div>
         <div class="transfer-feed" id="transferFeed">
           <div class="feed-empty">Listening for real tool calls from connected AIs or Control Room…</div>

@@ -88,7 +88,8 @@ async function handleRpc(method, params, id) {
       result: {
         protocolVersion: params?.protocolVersion || "2024-11-05",
         capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} },
-        serverInfo: { name: "mcpilot", version: VERSION }
+        serverInfo: { name: "mcpilot", version: VERSION },
+        instructions: "MCPilot Windows MCP server (103 tools across Terminal, Files, Desktop, System, Web, Admin, and Utilities). Canonical tool names use category prefixes: use `terminal_powershell` (not legacy `terminal_powershell_run`), `terminal_execute_command`, `terminal_cmd`, `file_read_files`, `file_write_file`, `file_edit_block`, `toggle_admin_mode`. If tools are deferred in your client, run tool_search before invoking a tool by name, or connect with `/mcp?profile=core` or `/mcp?profile=dev` for a smaller un-deferred toolset."
       }
     };
   }

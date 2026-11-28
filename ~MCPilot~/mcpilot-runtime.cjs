@@ -791,7 +791,7 @@ function audit(rec) {
 }
 
 // ---- ?profile=core|dev|web|desktop|full: slim tool sets for small local models or task-focused sessions ----
-const CORE_TOOLS = new Set(["read_files", "read_file_lines", "list_directory", "tree_view", "search_files", "get_file_info", "file_exists", "exists", "write_file", "edit_block", "replace_file_content", "create_directory", "move_file", "copy_file", "delete_file", "execute_command", "powershell_run", "cmd_run", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions", "list_processes", "system_info", "web_fetch", "web_search", "time_now", "get_mcpilot_logs", "search_tools"]);
+const CORE_TOOLS = new Set(["read_files", "read_file_lines", "list_directory", "tree_view", "search_files", "get_file_info", "file_exists", "exists", "write_file", "edit_block", "replace_file_content", "create_directory", "move_file", "copy_file", "delete_file", "execute_command", "powershell_run", "cmd_run", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions", "list_processes", "system_info", "web_fetch", "web_search", "time_now", "get_mcpilot_logs", "search_tools", "toggle_admin_mode", "check_admin_status", "tunnel_diagnostics"]);
 const PROFILE_CATEGORIES = {
   dev: new Set(["files", "terminal", "utilities"]),
   web: new Set(["web", "utilities"]),

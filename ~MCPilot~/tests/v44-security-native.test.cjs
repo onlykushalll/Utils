@@ -450,8 +450,21 @@ test("Health endpoint serves animated HTML to browsers and JSON to API/curl/tunn
   const jsRes = await fetch(BASE + "/assets/health.js");
   assert.equal(jsRes.status, 200);
   const healthJs = await jsRes.text();
-  assert.match(healthJs, /startAmbientCarrier/);
-  assert.match(healthJs, /launchReturnPulse/);
+  assert.doesNotMatch(healthJs, /startAmbientCarrier/);
+  assert.match(healthJs, /launchCompletedCallFlow/);
+  assert.match(healthJs, /is-error/);
+  assert.ok(liveHealth.activity.summary && typeof liveHealth.activity.summary.okCalls === "number");
+
+  const initRpc = await (await fetch(BASE + "/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 77, method: "initialize", params: { protocolVersion: "2024-11-05" } })
+  })).json();
+  assert.match(String(initRpc.result?.instructions || ""), /terminal_powershell/);
+
+  const psStrTimeout = await call("terminal_powershell_run", { command: "Write-Output ok-str-ms", timeout_ms: "15000" });
+  assert.equal(psStrTimeout.ok, true, psStrTimeout.text);
+  assert.equal(psStrTimeout.text.trim(), "ok-str-ms");
 
   const appJs = await (await fetch(BASE + "/assets/app.js")).text();
   assert.match(appJs, /byId\("toolForm"\)\.addEventListener\("submit"/);

@@ -261,7 +261,7 @@ function createHttpServerApp({
       };
       logMessage("TOOL_AUDIT", auditRec.tool, auditRec);
       rt.audit({ ev: "call", ...auditRec });
-      liveId = health.beginLiveTransfer(toolName, routeTransport);
+      liveId = health.beginLiveTransfer(toolName, routeTransport, callerContext.type || "api");
     }
 
     const callStart = Date.now();
@@ -279,9 +279,18 @@ function createHttpServerApp({
         ? !(out && (out.error || (out.result && out.result.isError)))
         : !(out && out.isError);
       const outText = ctxExtra && ctxExtra.isRpc
-        ? (out && out.result && out.result.content && out.result.content[0] ? String(out.result.content[0].text || "") : "")
+        ? (out && out.result && out.result.content && out.result.content[0] ? String(out.result.content[0].text || "") : String(out && out.error && out.error.message || ""))
         : (out && out.content && out.content[0] ? String(out.content[0].text || "") : "");
-      health.endLiveTransfer(liveId, okFlag, Buffer.byteLength(outText, "utf8"));
+      let errHint = "";
+      if (!okFlag) {
+        if (/ADMIN_PASSWORD_REQUIRED/i.test(outText)) errHint = "ADMIN_PASSWORD_REQUIRED";
+        else if (/ADMIN_MODE_REQUIRED/i.test(outText)) errHint = "ADMIN_MODE_REQUIRED";
+        else if (/^Refused:/i.test(outText)) errHint = "POLICY_REFUSED";
+        else if (/timed out/i.test(outText)) errHint = "TIMEOUT";
+        else if (/scope is required/i.test(outText)) errHint = "SCOPE_DENIED";
+        else errHint = "EXEC_ERROR";
+      }
+      health.endLiveTransfer(liveId, okFlag, Buffer.byteLength(outText, "utf8"), errHint);
       const tag = ctxExtra && ctxExtra.isRpc ? "MCP_TOOL_CALL" : "TOOL_EXEC";
       logMessage(tag, `Tool '${toolName}' executed in ${Date.now() - callStart}ms`);
       rt.audit({ ev: "done", id: auditId, tool: toolName, ms: Date.now() - callStart, ok: okFlag });

@@ -9,7 +9,11 @@
     lastSeenSeq: 0,
     initializedFeed: false,
     connected: true,
-    carrierRaf: 0,
+    feedFilter: "all",
+    activeSeqs: new Set(),
+    completedSeqs: new Set(),
+    inflightVisualCount: 0,
+    probing: false,
     reducedMotion: window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
   };
 
@@ -47,9 +51,9 @@
     $("uptimeValue").textContent = formatUptime(state.uptimeAnchor.baseSec + Math.max(0, elapsed));
   }
 
-  function renderConduits(lanesCount, connected, busy) {
+  function renderConduits(lanesCount, connected, busy, hasError) {
     const lanes = Math.max(1, Math.min(6, lanesCount || 1));
-    const key = `${lanes}:${connected ? 1 : 0}:${busy ? 1 : 0}`;
+    const key = `${lanes}:${connected ? 1 : 0}:${busy ? 1 : 0}:${hasError ? 1 : 0}`;
     if (state.lastLanesKey === key) return;
     state.lastLanesKey = key;
 
@@ -60,15 +64,12 @@
     const addCurve = (x1, x2, offset) => {
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("d", `M ${x1} 78 Q ${(x1 + x2) / 2} ${78 + offset} ${x2} 78`);
-      const cls = "conduit-line" + (!connected ? " is-down" : (busy ? " is-active" : ""));
+      const cls = "conduit-line" + (!connected ? " is-down" : (busy ? " is-active" + (hasError ? " is-error" : "") : ""));
       path.setAttribute("class", cls);
       group.appendChild(path);
     };
 
-    // Clients -> Edge (3 symmetric client channels so left & right halves are visibly linked)
     [-26, 0, 26].forEach(off => addCurve(164, 328, off));
-
-    // Edge -> MCPilot Origin (matching exact active tunnel connection count)
     const spread = lanes === 1 ? [0] : Array.from({ length: lanes }, (_, i) => -36 + (i * 72) / (lanes - 1));
     spread.forEach(off => addCurve(492, 654, off));
   }
@@ -83,146 +84,82 @@
     };
   }
 
-  function startAmbientCarrier() {
-    if (state.reducedMotion || state.carrierRaf) return;
-    const layer = $("carrierLayer");
-    if (!layer) return;
-
-    const makeOrb = cls => {
-      const c = document.createElementNS(SVG_NS, "circle");
-      c.setAttribute("r", "3.4");
-      c.setAttribute("class", cls);
-      layer.appendChild(c);
-      return c;
-    };
-    const reqLeft = makeOrb("carrier-orb");
-    const reqRight = makeOrb("carrier-orb");
-    const ackOrb = makeOrb("carrier-orb is-return");
-    const cycleMs = 4600;
-    const t0 = performance.now();
-
-    function step(now) {
-      const hidden = !state.connected;
-      [reqLeft, reqRight, ackOrb].forEach(el => { el.style.display = hidden ? "none" : ""; });
-      if (!hidden) {
-        const p1 = ((now - t0) % cycleMs) / cycleMs;
-        const p2 = ((now - t0 + cycleMs * 0.5) % cycleMs) / cycleMs;
-        const pRev = ((now - t0 + cycleMs * 0.25) % cycleMs) / cycleMs;
-
-        // Smooth ambient carrier across Clients <-> Edge (left) and Edge <-> MCPilot (right)
-        const lp = quadPoint(164, 328, -26, p1);
-        reqLeft.setAttribute("cx", lp.x.toFixed(1));
-        reqLeft.setAttribute("cy", lp.y.toFixed(1));
-
-        const rp = quadPoint(492, 654, -12, p2);
-        reqRight.setAttribute("cx", rp.x.toFixed(1));
-        reqRight.setAttribute("cy", rp.y.toFixed(1));
-
-        const ackSeg = pRev < 0.5
-          ? quadPoint(654, 492, 12, pRev / 0.5)
-          : quadPoint(328, 164, 26, (pRev - 0.5) / 0.5);
-        ackOrb.setAttribute("cx", ackSeg.x.toFixed(1));
-        ackOrb.setAttribute("cy", ackSeg.y.toFixed(1));
-      }
-      state.carrierRaf = requestAnimationFrame(step);
-    }
-    state.carrierRaf = requestAnimationFrame(step);
-  }
-
-  function pulseHalo(id) {
+  function pulseHalo(id, isError) {
     const el = $(id);
     if (!el || state.reducedMotion) return;
-    el.classList.remove("pulse");
+    el.classList.remove("pulse", "is-error-halo");
     void el.getBoundingClientRect();
+    if (isError) el.classList.add("is-error-halo");
     el.classList.add("pulse");
   }
 
-  function launchReturnPulse(isError, rightOff, leftOff) {
-    const layer = $("flightLayer");
-    if (!layer || state.reducedMotion) return;
-    const orb = document.createElementNS(SVG_NS, "circle");
-    orb.setAttribute("r", "5.5");
-    orb.setAttribute("class", "carrier-orb " + (isError ? "is-error" : "is-return"));
-    orb.style.opacity = "0.95";
-    layer.appendChild(orb);
-
-    const dur = 1500;
-    const t0 = performance.now();
-    pulseHalo("originHalo");
-    let edgeTriggered = false;
-
-    function frame(now) {
-      const p = Math.min(1, (now - t0) / dur);
-      let pt;
-      if (p < 0.45) {
-        pt = quadPoint(654, 492, rightOff, p / 0.45);
-      } else if (p < 0.55) {
-        if (!edgeTriggered) { edgeTriggered = true; pulseHalo("edgeHalo"); }
-        const k = (p - 0.45) / 0.10;
-        pt = { x: 492 - k * 164, y: 78 };
-      } else {
-        pt = quadPoint(328, 164, leftOff, (p - 0.55) / 0.45);
-      }
-      orb.setAttribute("cx", pt.x.toFixed(1));
-      orb.setAttribute("cy", pt.y.toFixed(1));
-      orb.style.opacity = p > 0.85 ? String((1 - p) / 0.15) : "0.95";
-      if (p < 1) requestAnimationFrame(frame);
-      else {
-        pulseHalo("clientHalo");
-        orb.remove();
-      }
-    }
-    requestAnimationFrame(frame);
+  function refreshConduitActivity(isError) {
+    const busy = state.inflightVisualCount > 0 || ((state.lastData?.activity?.activeCount || 0) > 0);
+    const tun = state.lastData?.tunnel;
+    const conn = tun ? !!tun.connected : true;
+    renderConduits(tun ? (tun.connections || 1) : 1, conn, busy, !!isError);
   }
 
-  function launchRealToolCapsule(item, laneIdx) {
+  function animatePacketHop({ label, pillCls, orbCls, fromRightToLeft, leftOff, rightOff, dur, onArrive }) {
     const layer = $("flightLayer");
-    if (!layer || state.reducedMotion) return;
+    if (!layer || state.reducedMotion) {
+      if (onArrive) onArrive();
+      return;
+    }
+    state.inflightVisualCount += 1;
+    refreshConduitActivity(orbCls.includes("is-error"));
 
-    const label = String(item.tool || "tool").slice(0, 18);
-    const width = Math.max(64, Math.min(140, label.length * 6.4 + 20));
     const g = document.createElementNS(SVG_NS, "g");
     g.setAttribute("class", "flight-group");
 
-    const rect = document.createElementNS(SVG_NS, "rect");
-    rect.setAttribute("x", String(-width / 2));
-    rect.setAttribute("y", "-11");
-    rect.setAttribute("width", String(width));
-    rect.setAttribute("height", "22");
-    rect.setAttribute("rx", "11");
-    rect.setAttribute("class", "flight-pill" + (item.status === "error" ? " is-error" : ""));
+    // Bright glowing leading dot so every tool call & failure (red dot) is unmistakably clear
+    const dot = document.createElementNS(SVG_NS, "circle");
+    dot.setAttribute("r", "5.5");
+    dot.setAttribute("class", "carrier-orb " + orbCls);
 
-    const txt = document.createElementNS(SVG_NS, "text");
-    txt.setAttribute("class", "flight-text");
-    txt.textContent = label;
+    if (label) {
+      const width = Math.max(66, Math.min(148, label.length * 6.3 + 22));
+      const rect = document.createElementNS(SVG_NS, "rect");
+      rect.setAttribute("x", String(-width / 2));
+      rect.setAttribute("y", "-25");
+      rect.setAttribute("width", String(width));
+      rect.setAttribute("height", "19");
+      rect.setAttribute("rx", "9.5");
+      rect.setAttribute("class", "flight-pill " + pillCls);
 
-    g.append(rect, txt);
+      const txt = document.createElementNS(SVG_NS, "text");
+      txt.setAttribute("y", "-15.5");
+      txt.setAttribute("class", "flight-text");
+      txt.textContent = label;
+      g.append(rect, txt);
+    }
+    g.append(dot);
     layer.appendChild(g);
 
-    const leftOffsets = [-26, 0, 26];
-    const rightOffsets = [-36, -12, 12, 36];
-    const leftOff = leftOffsets[laneIdx % leftOffsets.length];
-    const rightOff = rightOffsets[laneIdx % rightOffsets.length];
-    const dur = 2600;
+    const isErr = orbCls.includes("is-error");
     const t0 = performance.now();
-
     let edgePulsed = false;
-    pulseHalo("clientHalo");
+    pulseHalo(fromRightToLeft ? "originHalo" : "clientHalo", isErr);
 
     function frame(now) {
       const p = Math.min(1, (now - t0) / dur);
       let pt;
-      if (p < 0.43) {
-        // Phase 1: visibly glide across AI CLIENTS -> CLOUDFLARE EDGE (~1.12s)
-        pt = quadPoint(166, 328, leftOff, p / 0.43);
-      } else if (p < 0.54) {
-        // Phase 2: brief smooth relay across EDGE (~0.29s)
-        if (!edgePulsed) { edgePulsed = true; pulseHalo("edgeHalo"); }
-        const k = (p - 0.43) / 0.11;
-        pt = { x: 328 + k * 164, y: 78 };
+      if (!fromRightToLeft) {
+        if (p < 0.43) pt = quadPoint(166, 328, leftOff, p / 0.43);
+        else if (p < 0.54) {
+          if (!edgePulsed) { edgePulsed = true; pulseHalo("edgeHalo", isErr); }
+          pt = { x: 328 + ((p - 0.43) / 0.11) * 164, y: 78 };
+        } else {
+          pt = quadPoint(492, 654, rightOff, (p - 0.54) / 0.46);
+        }
       } else {
-        // Phase 3: visibly glide across CLOUDFLARE EDGE -> MCPILOT (~1.19s)
-        pt = quadPoint(492, 654, rightOff, (p - 0.54) / 0.46);
+        if (p < 0.43) pt = quadPoint(654, 492, rightOff, p / 0.43);
+        else if (p < 0.54) {
+          if (!edgePulsed) { edgePulsed = true; pulseHalo("edgeHalo", isErr); }
+          pt = { x: 492 - ((p - 0.43) / 0.11) * 164, y: 78 };
+        } else {
+          pt = quadPoint(328, 166, leftOff, (p - 0.54) / 0.46);
+        }
       }
       g.setAttribute("transform", `translate(${pt.x.toFixed(1)},${pt.y.toFixed(1)})`);
       g.style.opacity = p > 0.9 ? String((1 - p) / 0.1) : "1";
@@ -230,20 +167,97 @@
         requestAnimationFrame(frame);
       } else {
         g.remove();
-        launchReturnPulse(item.status === "error", rightOff, leftOff);
+        state.inflightVisualCount = Math.max(0, state.inflightVisualCount - 1);
+        pulseHalo(fromRightToLeft ? "clientHalo" : "originHalo", isErr);
+        refreshConduitActivity(false);
+        if (onArrive) onArrive();
       }
     }
     requestAnimationFrame(frame);
   }
 
+  function launchLiveCallInbound(item, laneIdx) {
+    const seq = Number(item.seq);
+    if (state.activeSeqs.has(seq) || state.completedSeqs.has(seq)) return;
+    state.activeSeqs.add(seq);
+    const leftOffsets = [-26, 0, 26];
+    const rightOffsets = [-36, -12, 12, 36];
+    const leftOff = leftOffsets[laneIdx % leftOffsets.length];
+    const rightOff = rightOffsets[laneIdx % rightOffsets.length];
+    const viaTag = item.transport === "tunnel" ? "" : " (local)";
+    animatePacketHop({
+      label: String(item.tool || "tool").slice(0, 16) + viaTag,
+      pillCls: "is-running",
+      orbCls: "is-running",
+      fromRightToLeft: false,
+      leftOff,
+      rightOff,
+      dur: 1500
+    });
+  }
+
+  function launchCompletedCallFlow(item, laneIdx) {
+    const seq = Number(item.seq);
+    if (state.completedSeqs.has(seq)) return;
+    state.completedSeqs.add(seq);
+    if (state.completedSeqs.size > 400) state.completedSeqs.clear();
+
+    const wasAlreadyInbound = state.activeSeqs.delete(seq);
+    const isErr = item.status === "error";
+    const isLocal = item.transport && item.transport !== "tunnel";
+    const leftOffsets = [-26, 0, 26];
+    const rightOffsets = [-36, -12, 12, 36];
+    const leftOff = leftOffsets[laneIdx % leftOffsets.length];
+    const rightOff = rightOffsets[laneIdx % rightOffsets.length];
+
+    const viaLabel = isLocal ? " · local" : "";
+    const returnLabel = isErr
+      ? `ERR ${String(item.tool || "").slice(0, 12)}`
+      : `${String(item.tool || "ok").slice(0, 13)} · ${item.ms || 1}ms`;
+
+    const fireReturn = () => animatePacketHop({
+      label: returnLabel,
+      pillCls: isErr ? "is-error" : "is-return-ok",
+      orbCls: isErr ? "is-error" : "is-return",
+      fromRightToLeft: true,
+      leftOff,
+      rightOff,
+      dur: 1650
+    });
+
+    if (wasAlreadyInbound) {
+      fireReturn();
+      return;
+    }
+
+    animatePacketHop({
+      label: String(item.tool || "tool").slice(0, 16) + viaLabel,
+      pillCls: isErr ? "is-error" : (isLocal ? "is-local" : ""),
+      orbCls: isErr ? "is-error" : (isLocal ? "is-local" : ""),
+      fromRightToLeft: false,
+      leftOff,
+      rightOff,
+      dur: 1850,
+      onArrive: () => setTimeout(fireReturn, 140)
+    });
+  }
+
   function renderTransferFeed(activity, newSeqSet) {
     const feed = $("transferFeed");
     if (!feed) return;
-    const active = (activity && Array.isArray(activity.active)) ? activity.active : [];
-    const recent = (activity && Array.isArray(activity.recent)) ? activity.recent : [];
+    const f = state.feedFilter || "all";
+    const active = ((activity && Array.isArray(activity.active)) ? activity.active : []).filter(item =>
+      f === "all" || (f === "tunnel" && item.transport === "tunnel")
+    );
+    const recent = ((activity && Array.isArray(activity.recent)) ? activity.recent : []).filter(item => {
+      if (f === "ok") return item.status === "ok";
+      if (f === "error") return item.status === "error";
+      if (f === "tunnel") return item.transport === "tunnel";
+      return true;
+    });
 
     if (active.length === 0 && recent.length === 0) {
-      feed.innerHTML = '<div class="feed-empty">Listening for real tool calls from connected AIs or Control Room…</div>';
+      feed.innerHTML = `<div class="feed-empty">${f === "all" ? "Listening for real tool calls from connected AIs or Control Room…" : "No matching tool calls for this filter yet."}</div>`;
       return;
     }
 
@@ -251,10 +265,11 @@
     const addRow = (item, running) => {
       const row = document.createElement("div");
       const isNew = newSeqSet.has(item.seq);
-      row.className = "feed-row" + (running ? " is-running" : "") + (isNew ? " is-new" : "");
+      const isErr = !running && item.status === "error";
+      row.className = "feed-row" + (running ? " is-running" : "") + (isErr ? " is-error-row" : "") + (isNew ? " is-new" : "");
 
       const badge = document.createElement("span");
-      const status = running ? "running" : (item.status === "error" ? "error" : "ok");
+      const status = running ? "running" : (isErr ? "error" : "ok");
       badge.className = "feed-badge is-" + status;
       badge.textContent = running ? "LIVE" : status.toUpperCase();
 
@@ -265,7 +280,9 @@
       toolEl.textContent = item.tool || "tool";
       const metaEl = document.createElement("span");
       metaEl.className = "feed-meta";
-      metaEl.textContent = `${item.category || "Tools"} · via ${item.transport || "http"}${running ? "" : " · " + formatAgo(item.ts)}`;
+      const callerTxt = item.caller ? ` (${item.caller})` : "";
+      const errTxt = isErr && item.errorHint ? ` · ${item.errorHint}` : "";
+      metaEl.textContent = `${item.category || "Tools"} · via ${item.transport || "http"}${callerTxt}${running ? "" : " · " + formatAgo(item.ts)}${errTxt}`;
       main.append(toolEl, metaEl);
 
       const right = document.createElement("span");
@@ -283,6 +300,8 @@
   }
 
   async function runProbe() {
+    if (state.probing) return;
+    state.probing = true;
     const t0 = performance.now();
     try {
       const res = await fetch("/health?format=json&live=1", {
@@ -296,7 +315,8 @@
       const isOk = data && data.status === "ok";
       const tun = data && data.tunnel ? data.tunnel : null;
       const connected = tun ? !!tun.connected : true;
-      const act = data && data.activity ? data.activity : { totalCalls: 0, activeCount: 0, active: [], recent: [] };
+      const act = data && data.activity ? data.activity : { totalCalls: 0, activeCount: 0, summary: {}, active: [], recent: [] };
+      const sum = act.summary || {};
       const degraded = !isOk || (tun && !tun.connected) || rtt > 900;
       state.connected = isOk && connected;
 
@@ -334,8 +354,8 @@
 
       if ($("headlineText")) {
         $("headlineText").textContent = tun && tun.connected
-          ? `Cloudflare tunnel is healthy over ${String(tun.protocol || "http2").toUpperCase()} (${tun.connections} conduits) with real-time call monitoring.`
-          : "MCPilot server is healthy and ready for incoming MCP tool calls.";
+          ? `Cloudflare tunnel is healthy over ${String(tun.protocol || "http2").toUpperCase()} (${tun.connections} conduits) with live request & failure visualization.`
+          : "MCPilot server is healthy and watching for live incoming MCP tool calls.";
       }
       if ($("middleNodeLabel")) {
         $("middleNodeLabel").textContent = data.transport === "cloudflare-tunnel" || tun ? "CLOUDFLARE EDGE" : "LOCAL ROUTER";
@@ -351,45 +371,61 @@
       if ($("conduitsMetric")) $("conduitsMetric").textContent = tun ? `${tun.connections || 0} links` : "Local";
       if ($("protocolMetric")) $("protocolMetric").textContent = tun ? `Protocol: ${String(tun.protocol || "auto").toUpperCase()}` : `Protocol: ${data.protocol || "http"}`;
       if ($("transfersMetric")) $("transfersMetric").textContent = String(act.totalCalls || 0);
-      if ($("activeCallsMetric")) $("activeCallsMetric").textContent = `${act.activeCount || 0} active in flight`;
+      if ($("activeCallsMetric")) $("activeCallsMetric").textContent = `${sum.okCalls || 0} ok · ${sum.errorCalls || 0} err · ${act.activeCount || 0} in flight`;
+      if ($("routeSplitChip")) $("routeSplitChip").textContent = `Traffic: ${sum.tunnelCalls || 0} tunnel · ${sum.localCalls || 0} local`;
+      if ($("avgLatencyChip")) $("avgLatencyChip").textContent = `Avg tool time: ${sum.avgMs ? sum.avgMs + " ms" : "—"}`;
+      if ($("hostWorkersChip") && data.stats) {
+        $("hostWorkersChip").hidden = false;
+        $("hostWorkersChip").textContent = `PS pool: ${data.stats.psBusy || 0}/${data.stats.psWorkers || 0} · RAM: ${data.stats.rssMB || 0} MB · Lag p99: ${data.stats.lagP99ms || 0} ms · Native: ${data.stats.nativeAlive ? "up" : "off"}`;
+      }
       if ($("lastProbeTime")) $("lastProbeTime").textContent = `Last probe: ${new Date().toLocaleTimeString([], { hour12: false })}`;
 
-      // Track newly observed real tool calls and animate them flying across the tunnel!
-      const combined = [...(act.active || []), ...(act.recent || [])];
+      const activeList = (act.active || []).slice().sort((a, b) => a.seq - b.seq);
+      const recentList = (act.recent || []).slice().sort((a, b) => a.seq - b.seq);
+      const combined = [...activeList, ...recentList];
       const maxSeq = combined.reduce((m, x) => Math.max(m, Number(x.seq) || 0), state.lastSeenSeq);
       const newSeqSet = new Set();
 
       if (state.initializedFeed) {
-        const newlyArrived = combined
-          .filter(x => Number(x.seq) > state.lastSeenSeq)
-          .sort((a, b) => a.seq - b.seq);
-        newlyArrived.forEach((item, idx) => {
+        activeList.forEach((item, idx) => {
           newSeqSet.add(item.seq);
-          setTimeout(() => launchRealToolCapsule(item, idx), idx * 240);
+          launchLiveCallInbound(item, idx);
+        });
+        const newlyFinished = recentList.filter(x => Number(x.seq) > state.lastSeenSeq || state.activeSeqs.has(Number(x.seq)));
+        newlyFinished.forEach((item, idx) => {
+          newSeqSet.add(item.seq);
+          setTimeout(() => launchCompletedCallFlow(item, idx), idx * 260);
         });
       } else {
-        const justFinished = combined.find(x => x.ts && (Date.now() - Date.parse(x.ts)) < 4000);
-        if (justFinished) {
+        activeList.forEach((item, idx) => {
+          newSeqSet.add(item.seq);
+          launchLiveCallInbound(item, idx);
+        });
+        const justFinished = recentList.slice(-1)[0];
+        if (justFinished && justFinished.ts && (Date.now() - Date.parse(justFinished.ts)) < 4000) {
           newSeqSet.add(justFinished.seq);
-          launchRealToolCapsule(justFinished, 0);
+          launchCompletedCallFlow(justFinished, 0);
         }
       }
       state.lastSeenSeq = maxSeq;
       state.initializedFeed = true;
 
-      const busy = (act.activeCount || 0) > 0 || newSeqSet.size > 0;
-      renderConduits(tun ? (tun.connections || 1) : 1, connected, busy);
+      const hasRecentError = Array.from(newSeqSet).some(sq => recentList.some(r => r.seq === sq && r.status === "error"));
+      const busy = (act.activeCount || 0) > 0 || state.inflightVisualCount > 0 || newSeqSet.size > 0;
+      renderConduits(tun ? (tun.connections || 1) : 1, connected, busy, hasRecentError);
 
-      if ($("activityDot")) $("activityDot").className = "idle-pulse" + (act.activeCount > 0 ? " is-busy" : "");
+      if ($("activityDot")) $("activityDot").className = "idle-pulse" + (busy ? " is-busy" : "");
       if ($("activityText")) {
         if (act.activeCount > 0) {
-          $("activityText").textContent = `Transferring ${act.activeCount} live tool call${act.activeCount > 1 ? "s" : ""}: ${act.active.map(x => x.tool).join(", ")}`;
-        } else if (newSeqSet.size > 0) {
-          $("activityText").textContent = `Transferred ${newSeqSet.size} tool call${newSeqSet.size > 1 ? "s" : ""}`;
+          $("activityText").textContent = `Running ${act.activeCount} live call${act.activeCount > 1 ? "s" : ""}: ${act.active.map(x => x.tool).join(", ")}`;
+        } else if (newSeqSet.size > 0 || state.inflightVisualCount > 0) {
+          $("activityText").textContent = hasRecentError
+            ? `Completed with failed call (${recentList.filter(r => newSeqSet.has(r.seq) && r.status === "error").map(r => r.tool).join(", ")})`
+            : `Completed ${Math.max(1, newSeqSet.size)} live tool transfer${newSeqSet.size > 1 ? "s" : ""}`;
         } else {
           $("activityText").textContent = tun && tun.connected
-            ? `Tunnel ready (${tun.connections} ${String(tun.protocol || "").toUpperCase()} links) · Watching live traffic`
-            : "Origin ready · Watching live tool traffic";
+            ? `Tunnel ready (${tun.connections} ${String(tun.protocol || "").toUpperCase()} links) · Idle (live calls only)`
+            : "Origin ready · Idle (live calls only)";
         }
       }
 
@@ -405,7 +441,9 @@
         $("overallBadge").className = "pill pill-status is-down";
       }
       if ($("headlineText")) $("headlineText").textContent = `Health probe failed: ${err.message}`;
-      renderConduits(1, false, false);
+      renderConduits(1, false, false, false);
+    } finally {
+      state.probing = false;
     }
   }
 
@@ -442,9 +480,16 @@
     } catch {}
   });
 
+  $("feedFilters")?.addEventListener("click", e => {
+    const btn = e.target.closest("[data-filter]");
+    if (!btn) return;
+    state.feedFilter = btn.dataset.filter || "all";
+    document.querySelectorAll("#feedFilters .filter-btn").forEach(b => b.classList.toggle("is-active", b === btn));
+    if (state.lastData?.activity) renderTransferFeed(state.lastData.activity, new Set());
+  });
+
   setInterval(tickUptime, 1000);
-  renderConduits(1, true, false);
-  startAmbientCarrier();
+  renderConduits(1, true, false, false);
   runProbe();
-  setInterval(runProbe, 750);
+  setInterval(runProbe, 600);
 })();

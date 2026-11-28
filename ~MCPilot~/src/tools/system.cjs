@@ -53,8 +53,13 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
     );
   }
 
+  function parsePositiveMs(val, fallback, maxMs = 600000) {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.min(n, maxMs) : fallback;
+  }
+
   async function ps(command, timeoutMs = 120000, forceElevated = false, preventElevated = false) {
-    const effectiveTimeout = (typeof timeoutMs === "number" && timeoutMs > 0) ? Math.min(timeoutMs, 600000) : 120000;
+    const effectiveTimeout = parsePositiveMs(timeoutMs, 120000, 600000);
     const isElevated = preventElevated ? false : (forceElevated || sec.isAdminEnabled());
     const isProcAdmin = preventElevated ? false : await sec.checkIsAdminProcess();
 
@@ -237,11 +242,12 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
           if (gate) return gate;
         }
         const wantElevated = (a.elevated || sec.isAdminEnabled()) && process.platform === "win32";
+        const hardMs = parsePositiveMs(a.timeout_ms, 0, 600000);
+        const softMs = parsePositiveMs(a.soft_timeout_ms, 0, 600000);
         if (wantElevated && !(await sec.checkIsAdminProcess())) {
-          const timeoutMs = typeof a.timeout_ms === "number" && a.timeout_ms > 0 ? Math.min(a.timeout_ms, 600000) : 120000;
-          return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, timeoutMs, true));
+          return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, hardMs || 120000, true));
         }
-        const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: a.shell, hardMs: a.timeout_ms, softMs: a.soft_timeout_ms });
+        const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: a.shell, hardMs: hardMs || undefined, softMs: softMs || undefined });
         return r.isError ? err(r.text) : ok(r.text);
       } catch (e) { return err(e.message); }
     },
@@ -256,10 +262,12 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
           if (gate) return gate;
         }
         const wantElevated = (a.elevated || sec.isAdminEnabled()) && process.platform === "win32";
+        const hardMs = parsePositiveMs(a.timeout_ms, 0, 600000);
+        const softMs = parsePositiveMs(a.soft_timeout_ms, 0, 600000);
         if (wantElevated && !(await sec.checkIsAdminProcess())) {
-          return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, a.timeout_ms || 0, true));
+          return ok(await ps((a.cwd ? "Set-Location -LiteralPath '" + escapePsString(a.cwd) + "'\n" : "") + a.command, hardMs || 120000, true));
         }
-        const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: "powershell", hardMs: a.timeout_ms, softMs: a.soft_timeout_ms });
+        const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: "powershell", hardMs: hardMs || undefined, softMs: softMs || undefined });
         return r.isError ? err(r.text) : ok(r.text);
       } catch (e) { return err(e.message); }
     },
@@ -269,7 +277,9 @@ function createSystemTools({ baseDir, logDir, logFile, rt, sec, health, getActiv
         if (typeof a.command !== "string" || !a.command.trim()) return err("Missing 'command' parameter.");
         const why = rt.commandPolicy(a.command);
         if (why) return err(why);
-        const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: "cmd", hardMs: a.timeout_ms, softMs: a.soft_timeout_ms });
+        const hardMs = parsePositiveMs(a.timeout_ms, 0, 600000);
+        const softMs = parsePositiveMs(a.soft_timeout_ms, 0, 600000);
+        const r = await rt.runCommand(a.command, { cwd: a.cwd, shell: "cmd", hardMs: hardMs || undefined, softMs: softMs || undefined });
         return r.isError ? err(r.text) : ok(r.text);
       } catch (e) { return err(e.message); }
     },

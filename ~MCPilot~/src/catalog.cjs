@@ -201,8 +201,8 @@ const toolDefs = [
 
   // ⚡ 4. COMMAND, TERMINAL & PROCESS MANAGEMENT
   { name: "execute_command", mcpName: "terminal_execute_command", desc: "[⚡ TERMINAL] Smart shell command runner: defaults to Windows PowerShell 5.1 and auto-switches to cmd.exe for cmd syntax (&&, %VAR%) or shell:'cmd'. UTF-8 output + exit code. Long commands move to a background session after soft_timeout_ms (55s).", schema: { command: { type: "string", description: "Command or multi-line script" }, cwd: { type: "string", description: "Working directory" }, shell: { type: "string", enum: ["auto", "powershell", "cmd"], description: "Default auto" }, soft_timeout_ms: { type: "number", description: "Wait this long before returning a PID (default 55000)" }, timeout_ms: { type: "number", description: "Hard kill limit in ms (default 600000)" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
-  { name: "powershell_run", mcpName: "terminal_powershell", desc: "[⚡ TERMINAL] Explicitly run a Windows PowerShell 5.1 script (multi-line safe, UTF-8 in and out). After soft_timeout_ms returns a PID to poll via read_process_output.", schema: { command: { type: "string" }, cwd: { type: "string" }, soft_timeout_ms: { type: "number" }, timeout_ms: { type: "number" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
-  { name: "cmd_run", mcpName: "terminal_cmd", desc: "[⚡ TERMINAL] Explicitly run commands or batch snippets in Windows Command Prompt (cmd.exe /d /c) with UTF-8 output and exit code.", schema: { command: { type: "string" }, cwd: { type: "string" }, soft_timeout_ms: { type: "number" }, timeout_ms: { type: "number" } }, required: ["command"], ro: false },
+  { name: "powershell_run", mcpName: "terminal_powershell", desc: "[⚡ TERMINAL] Explicitly run a Windows PowerShell 5.1 script (canonical replacement for powershell_run / terminal_powershell_run; multi-line safe, UTF-8 in and out). After soft_timeout_ms returns a PID to poll via read_process_output.", schema: { command: { type: "string" }, cwd: { type: "string" }, soft_timeout_ms: { type: "number" }, timeout_ms: { type: "number" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
+  { name: "cmd_run", mcpName: "terminal_cmd", desc: "[⚡ TERMINAL] Explicitly run commands or batch snippets in Windows Command Prompt (cmd.exe /d /c; aliases cmd_run / run_cmd) with UTF-8 output and exit code.", schema: { command: { type: "string" }, cwd: { type: "string" }, soft_timeout_ms: { type: "number" }, timeout_ms: { type: "number" } }, required: ["command"], ro: false },
   { name: "start_process", desc: "[⚡ TERMINAL] Start a command in the background; returns its PID and the first output (waits until it exits, goes quiet for 0.4s, or timeout_ms up to 30s). Poll with read_process_output, send input with interact_with_process, stop with force_terminate. Finished sessions stay readable for 15 minutes.", schema: { command: { type: "string" }, cwd: { type: "string" }, shell: { type: "string", enum: ["auto", "powershell", "cmd"] }, timeout_ms: { type: "number" }, max_runtime_ms: { type: "number" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
   { name: "read_process_output", desc: "[⚡ TERMINAL] Return the NEW output of a session since the last read plus its status (running, or finished with exit code). Waits up to timeout_ms (default 5000, max 30000) only when nothing is pending. full:true re-reads the buffered history.", schema: { pid: { type: "number" }, timeout_ms: { type: "number" }, full: { type: "boolean" } }, required: ["pid"], ro: true },
   { name: "interact_with_process", desc: "[⚡ TERMINAL] Send stdin input to process", schema: { pid: { type: "number" }, input: { type: "string" }, timeout_ms: { type: "number" } }, required: ["pid", "input"], ro: false },
@@ -456,15 +456,15 @@ function describeToolRisk(tool) {
 }
 
 function formatToolForMcp(tool) {
+  const name = deriveMcpName(tool);
   return {
-    name: deriveMcpName(tool),
+    name,
     description: tool.desc,
     inputSchema: { type: "object", properties: tool.schema, required: tool.required || [] },
     annotations: {
-      readOnlyHint: tool.ro,
-      destructiveHint: !tool.ro,
-      highRiskHint: tool.name === "toggle_admin_mode",
-      confidentialHint: tool.name === "toggle_admin_mode"
+      title: name,
+      readOnlyHint: !!tool.ro,
+      destructiveHint: !tool.ro
     }
   };
 }

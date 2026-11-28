@@ -6,8 +6,13 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
   const wdBase = `http://127.0.0.1:${watchdogPort}`;
   const _wdTunnelCache = { at: 0, inflight: null, data: null };
 
-  const LIVE_TRANSFER_MAX = 14;
+  const LIVE_TRANSFER_MAX = 24;
   let liveTransferSeq = 0;
+  let liveOkCount = 0;
+  let liveErrorCount = 0;
+  let liveTunnelCount = 0;
+  let liveLocalCount = 0;
+  let liveLatencySumMs = 0;
   const liveActiveCalls = new Map();
   const liveRecentTransfers = [];
 
@@ -58,11 +63,13 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
     return awaitFresh ? _wdTunnelCache.inflight : Promise.resolve(_wdTunnelCache.data);
   }
 
-  function beginLiveTransfer(toolName, transport) {
+  function beginLiveTransfer(toolName, transport, callerType) {
     const def = catalog.findToolDefinition(toolName);
     const resolved = def ? def.name : String(toolName || "unknown").slice(0, 64);
     const category = def ? catalog.describeToolCategory(def) : "Utilities";
     liveTransferSeq += 1;
+    if (transport === "tunnel") liveTunnelCount += 1;
+    else liveLocalCount += 1;
     const seq = liveTransferSeq;
     liveActiveCalls.set(seq, {
       seq,
@@ -70,24 +77,31 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
       ts: new Date().toISOString(),
       tool: resolved,
       category,
-      transport: transport || "http"
+      transport: transport || "http",
+      caller: callerType || "api"
     });
     return seq;
   }
 
-  function endLiveTransfer(seq, okFlag, byteCount = 0) {
+  function endLiveTransfer(seq, okFlag, byteCount = 0, errorHint = "") {
     if (!seq) return;
     const entry = liveActiveCalls.get(seq);
     liveActiveCalls.delete(seq);
     if (!entry) return;
+    const ms = Math.max(1, Date.now() - entry.startedAt);
+    liveLatencySumMs += ms;
+    if (okFlag) liveOkCount += 1;
+    else liveErrorCount += 1;
     liveRecentTransfers.unshift({
       seq: entry.seq,
       ts: new Date().toISOString(),
       tool: entry.tool,
       category: entry.category,
       transport: entry.transport,
+      caller: entry.caller,
       status: okFlag ? "ok" : "error",
-      ms: Math.max(1, Date.now() - entry.startedAt),
+      ...(okFlag || !errorHint ? {} : { errorHint: String(errorHint).slice(0, 48) }),
+      ms,
       bytes: Math.max(0, Number(byteCount) || 0)
     });
     if (liveRecentTransfers.length > LIVE_TRANSFER_MAX) liveRecentTransfers.length = LIVE_TRANSFER_MAX;
@@ -95,14 +109,23 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
 
   function getLiveActivitySnapshot() {
     const now = Date.now();
+    const completed = liveOkCount + liveErrorCount;
     return {
       totalCalls: liveTransferSeq,
       activeCount: liveActiveCalls.size,
+      summary: {
+        okCalls: liveOkCount,
+        errorCalls: liveErrorCount,
+        tunnelCalls: liveTunnelCount,
+        localCalls: liveLocalCount,
+        avgMs: completed ? Math.round((liveLatencySumMs / completed) * 10) / 10 : 0
+      },
       active: Array.from(liveActiveCalls.values()).map(item => ({
         seq: item.seq,
         tool: item.tool,
         category: item.category,
         transport: item.transport,
+        caller: item.caller,
         elapsedMs: Math.max(0, now - item.startedAt)
       })),
       recent: liveRecentTransfers.slice(0, LIVE_TRANSFER_MAX)
