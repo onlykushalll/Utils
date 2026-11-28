@@ -170,14 +170,17 @@ body { padding: clamp(18px, 3vw, 32px); }
 .conduit-line {
   fill: none;
   stroke: url(#conduitGrad);
-  stroke-width: 1.8;
-  stroke-dasharray: 5 6;
-  opacity: 0.42;
-  animation: conduit-flow 1.8s linear infinite;
-  transition: opacity .25s ease, stroke-width .25s ease;
+  stroke-width: 1.9;
+  stroke-dasharray: 5 7;
+  opacity: 0.46;
+  animation: conduit-flow 3.8s linear infinite;
+  transition: opacity .35s ease, stroke-width .35s ease;
 }
-.conduit-line.is-active { opacity: 0.92; stroke-width: 2.3; }
+.conduit-line.is-active { opacity: 0.94; stroke-width: 2.5; }
 .conduit-line.is-down { stroke: var(--red); animation: none; opacity: 0.55; }
+.carrier-orb { fill: var(--teal); opacity: 0.55; filter: drop-shadow(0 0 4px rgba(20, 122, 120, 0.45)); }
+.carrier-orb.is-return { fill: var(--green); opacity: 0.65; }
+.carrier-orb.is-error { fill: var(--red); opacity: 0.85; }
 
 .node-box {
   fill: #ffffff;

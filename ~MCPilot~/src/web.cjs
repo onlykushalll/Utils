@@ -525,14 +525,16 @@ function createWebTools({ rt, sec, logDir, ok, err, replaceFileAtomically }) {
         if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) {
           return err("Only HTTP or HTTPS URLs without embedded credentials are supported.");
         }
-        const hostClean = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+        const rawHost = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+        const hostClean = sec.normalizeIp ? sec.normalizeIp(rawHost) : rawHost;
         const selfPort = activeHttpPort;
         const wdPort = Number(process.env.MCPILOT_WATCHDOG_PORT) || 27878;
         const targetPort = Number(target.port || (target.protocol === "https:" ? 443 : 80));
         if (hostClean === "169.254.169.254" || hostClean === "fd00:ec2::254" || hostClean === "metadata.google.internal") {
           return err("Refused: cloud metadata endpoints are blocked by SSRF policy.");
         }
-        if (sec.isLoopback(hostClean) && (targetPort === wdPort || targetPort === 20241 || (targetPort === selfPort && /^\/(?:api\/session|api\/admin|authorize)/.test(target.pathname)))) {
+        const isLocalAlias = sec.isLoopback(hostClean) || hostClean === "0.0.0.0" || hostClean === "::";
+        if (isLocalAlias && (targetPort === wdPort || targetPort === 20241 || (targetPort === selfPort && /^\/(?:api\/session|api\/admin|authorize)/.test(target.pathname)))) {
           return err("Refused: internal supervisor and auth routes cannot be targeted via http_request.");
         }
         const method = String(a.method || "GET").toUpperCase();

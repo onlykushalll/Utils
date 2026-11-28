@@ -224,10 +224,13 @@ test("Red-team pentest: self-protection, SSRF, DNS-rebinding, auto-login spoof, 
     assert.equal(dl.status, 403, "/api/download must block " + secretTarget);
   }
 
-  // 2. http_request SSRF guards
+  // 2. http_request SSRF guards (including IPv4-mapped IPv6 and 0.0.0.0 aliases)
   for (const ssrfUrl of [
     "http://169.254.169.254/latest/meta-data/",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
     "http://127.0.0.1:27878/stop",
+    "http://[::ffff:127.0.0.1]:27878/status",
+    "http://0.0.0.0:27878/admin/ps",
     `${BASE}/api/session`
   ]) {
     const res = await call("http_request", { url: ssrfUrl, method: "POST", body: "{}" });
@@ -427,7 +430,9 @@ test("Health endpoint serves animated HTML to browsers and JSON to API/curl/tunn
   assert.match(htmlRes.headers.get("content-type") || "", /text\/html/);
   const htmlText = await htmlRes.text();
   assert.match(htmlText, /id="conduitGroup"/);
+  assert.match(htmlText, /id="carrierLayer"/);
   assert.match(htmlText, /id="flightLayer"/);
+  assert.ok(htmlText.indexOf('id="flightLayer"') > htmlText.indexOf("MCPILOT"), "flightLayer must render above node boxes");
   assert.match(htmlText, /id="transferFeed"/);
   assert.match(htmlText, /\/assets\/health\.js/);
 
@@ -444,6 +449,13 @@ test("Health endpoint serves animated HTML to browsers and JSON to API/curl/tunn
   assert.equal(cssRes.status, 200);
   const jsRes = await fetch(BASE + "/assets/health.js");
   assert.equal(jsRes.status, 200);
+  const healthJs = await jsRes.text();
+  assert.match(healthJs, /startAmbientCarrier/);
+  assert.match(healthJs, /launchReturnPulse/);
+
+  const appJs = await (await fetch(BASE + "/assets/app.js")).text();
+  assert.match(appJs, /byId\("toolForm"\)\.addEventListener\("submit"/);
+  assert.match(appJs, /ADMIN_MODE_REQUIRED/);
 });
 
 test("Adaptive profiles (?profile=dev/web), src/ self-protection & pool observability", async () => {

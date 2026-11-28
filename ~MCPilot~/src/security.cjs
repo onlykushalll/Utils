@@ -186,9 +186,30 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
   const adminPassLockout = { globalCount: 0, globalLockUntil: 0, globalStrikes: 0, byIp: new Map() };
   const __lockLogged = new Map();
 
+  function normalizeIp(ip) {
+    let value = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+    if (!value) return "";
+    const v4Mapped = value.match(/^(?:(?:0{1,4}:){5}|::)ffff:([a-f0-9.]+(?::[a-f0-9]+)?)$/i);
+    if (v4Mapped) {
+      const tail = v4Mapped[1];
+      if (net.isIPv4(tail)) return tail;
+      const hexParts = tail.split(":");
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        if (Number.isInteger(hi) && Number.isInteger(lo) && hi <= 0xffff && lo <= 0xffff) {
+          return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        }
+      }
+    }
+    if (value === "::ffff:0:0" || value === "::" || value === "0:0:0:0:0:0:0:0") return "::";
+    if (value === "::1" || value === "0:0:0:0:0:0:0:1") return "::1";
+    return value;
+  }
+
   function isLoopback(ip) {
-    const value = String(ip || "").toLowerCase().replace(/^::ffff:/, "");
-    return value === "127.0.0.1" || value === "::1" || value === "localhost";
+    const value = normalizeIp(ip);
+    return value === "127.0.0.1" || value === "::1" || value === "localhost" || value.startsWith("127.");
   }
 
   function getHostName(hostHeader) {
@@ -200,7 +221,7 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
   }
 
   function isPrivateNetworkIp(ip) {
-    const value = String(ip || "").toLowerCase().split("%")[0].replace(/^::ffff:/, "");
+    const value = normalizeIp(ip);
     if (net.isIPv4(value)) {
       const parts = value.split(".").map(Number);
       return parts[0] === 10 || parts[0] === 192 && parts[1] === 168 ||
@@ -754,6 +775,7 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     verifyAdminPassword,
     redactSecrets,
     isLoopback,
+    normalizeIp,
     isPrivateNetworkIp,
     isLoopbackHost,
     isPrivateNetworkHost,

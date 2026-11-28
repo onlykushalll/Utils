@@ -251,8 +251,12 @@
     byId("detailCloudflared").textContent = tunnelState;
     byId("detailLastCheck").textContent = checkTime;
     byId("detailSupervisorNote").textContent = watchdog.lastError || (tunnel.external ? "Existing process left untouched" : "No supervisor errors");
-    byId("adminStatus").textContent = (data.adminModeEnabled ? "Enabled · elevated" : "Disabled · standard") + (data.processElevated ? " (Admin OS token)" : "");
-    byId("adminBadge").textContent = data.adminModeEnabled ? "ELEVATED" : "STANDARD";
+    const ttlMin = data.adminSessionExpiresInSec > 0 ? Math.max(1, Math.ceil(data.adminSessionExpiresInSec / 60)) : 0;
+    const brokerNote = data.brokerElevated
+      ? (data.adminModeEnabled ? "Broker High · headless" : "Medium IL · Broker ready")
+      : (data.processElevated ? "Admin OS token" : "Standard OS token");
+    byId("adminStatus").textContent = (data.adminModeEnabled ? `Unlocked${ttlMin ? ` (${ttlMin}m idle left)` : ""}` : "Locked") + " · " + brokerNote;
+    byId("adminBadge").textContent = data.adminModeEnabled ? "ELEVATED" : (data.brokerElevated ? "LOCKED" : "STANDARD");
     byId("adminBadge").classList.toggle("enabled", !!data.adminModeEnabled);
     byId("adminToggleButton").textContent = data.adminModeEnabled ? "Disable admin mode" : "Enable admin mode";
     if (byId("sideBuild")) byId("sideBuild").textContent = data.build || data.version || "4.4";
@@ -717,12 +721,21 @@
         const input = document.createElement(isComplex ? "textarea" : "input");
         input.id = "arg-" + name;
         input.name = name;
+        const isPw = field.format === "password" || name === "password" || name === "admin_password";
         if (!isComplex) {
-          input.type = field.type === "integer" || field.type === "number" ? "number" : (field.format === "password" ? "password" : "text");
+          input.type = field.type === "integer" || field.type === "number" ? "number" : "text";
+          if (isPw) {
+            input.className = "secret-entry";
+            input.autocomplete = "one-time-code";
+            input.spellcheck = false;
+            input.setAttribute("autocapitalize", "none");
+            input.setAttribute("autocorrect", "off");
+          } else {
+            input.autocomplete = "off";
+          }
           if (input.type === "number" && field.type === "integer") input.step = "1";
           if (field.minimum != null) input.min = String(field.minimum);
           if (field.maximum != null) input.max = String(field.maximum);
-          if (field.format !== "password") input.autocomplete = "off";
         } else {
           input.spellcheck = false;
           input.placeholder = field.type === "array" ? "[]" : "{}";
@@ -780,6 +793,7 @@
   function askConfirmation(title, message, acceptLabel, danger) {
     return new Promise((resolve) => {
       const dialog = byId("confirmDialog");
+      if (dialog.open) dialog.close("cancel");
       byId("confirmTitle").textContent = title;
       byId("confirmMessage").textContent = message;
       byId("confirmEyebrow").textContent = danger ? "HIGH IMPACT · REVIEW CAREFULLY" : "ACTION REVIEW";
@@ -793,13 +807,13 @@
     });
   }
 
-  async function runSelectedTool() {
+  async function runSelectedTool(allowAdminRetry = true) {
     if (!state.selectedTool) return;
     let args;
     try { args = collectArguments(); } catch (error) { toast(error.message, "error"); return; }
     const tool = state.selectedTool;
     const risk = riskClass(tool);
-    if (risk !== "low") {
+    if (allowAdminRetry && risk !== "low") {
       const effects = Array.isArray(tool.effects) ? tool.effects.join("\n") : "";
       const summary = "Tool: " + tool.name + "\n\n" + (effects || tool.description || "This action may modify the system, files, or external state.") + "\n\nReview the inputs in the tool panel before continuing.";
       const ok = await askConfirmation("Run " + tool.name + "?", summary, "Run tool", risk === "high");
@@ -817,8 +831,19 @@
       state.lastResultText = output;
       byId("toolResult").textContent = output;
       byId("resultDuration").textContent = Math.round(performance.now() - started) + " ms";
-      if (result.isError || result.ok === false) toast("Tool returned an error.", "error");
-      else toast("Tool completed.");
+      if (tool.name === "toggle_admin_mode" || tool.name === "check_admin_status") loadStatus();
+      if (allowAdminRetry && tool.name !== "toggle_admin_mode" && (result.isError || result.ok === false) && /ADMIN_MODE_REQUIRED/i.test(output)) {
+        const wantUnlock = await askConfirmation("Admin Mode required", "This action requires Admin Mode for your Control Room session. Unlock Admin Mode now and retry " + tool.name + "?", "Unlock & run", true);
+        if (wantUnlock) {
+          const unlocked = await adminToggle(true);
+          if (unlocked) return await runSelectedTool(false);
+        }
+        toast("Admin Mode unlock is required.", "error");
+      } else if (result.isError || result.ok === false) {
+        toast("Tool returned an error.", "error");
+      } else {
+        toast("Tool completed.");
+      }
     } catch (error) {
       state.lastResultText = error.message;
       byId("toolResult").textContent = error.message;
@@ -968,21 +993,21 @@
     });
   }
 
-  async function adminToggle() {
+  async function adminToggle(forceEnable) {
     const button = byId("adminToggleButton");
     if (!state.status) await loadStatus();
     const current = state.status && state.status.adminModeEnabled;
-    const enable = !current;
+    const enable = forceEnable === true ? true : !current;
     let password;
     if (enable && state.status && state.status.adminPasswordRequired) {
       password = await askAdminPassword();
-      if (password === null) return;
+      if (password === null) return false;
     } else {
       const message = enable
         ? "Admin mode raises the impact of system tools for this MCPilot process. Continue only if you need it for a specific operation."
         : "Disable elevated mode for this MCPilot process?";
       const ok = await askConfirmation(enable ? "Enable admin mode?" : "Disable admin mode?", message, enable ? "Enable" : "Disable", enable);
-      if (!ok) return;
+      if (!ok) return false;
     }
     if (button) button.disabled = true;
     try {
@@ -991,7 +1016,11 @@
       if (result.ok === false || result.isError) throw new Error(result.error || result.content || "The operation failed.");
       toast(enable ? "Admin mode enabled." : "Admin mode disabled.");
       await loadStatus();
-    } catch (error) { toast(error.message, "error"); }
+      return true;
+    } catch (error) {
+      toast(error.message, "error");
+      return false;
+    }
     finally { if (button) button.disabled = false; }
   }
 
@@ -1374,7 +1403,7 @@
     byId("closeInfo").addEventListener("click", () => byId("infoDialog").close());
     document.querySelectorAll("[data-copy-info]").forEach(button => button.addEventListener("click", () => copyInfo(button.dataset.copyInfo)));
     byId("probeButton").addEventListener("click", probeConnections);
-    byId("adminToggleButton").addEventListener("click", adminToggle);
+    byId("adminToggleButton").addEventListener("click", () => adminToggle());
     byId("preferencesButton").addEventListener("click", () => {
       byId("preferencesDialog").showModal();
       loadSettings();
@@ -1446,7 +1475,8 @@
     byId("peerCallButton").addEventListener("click", runPeerTool);
     byId("peerTransferDirection").addEventListener("change", updatePeerTransferLabels);
     byId("peerTransferForm").addEventListener("submit", transferPeerFile);
-    byId("runToolButton").addEventListener("click", runSelectedTool);
+    byId("toolForm").addEventListener("submit", event => { event.preventDefault(); runSelectedTool(); });
+    byId("runToolButton").addEventListener("click", () => runSelectedTool());
     byId("toggleJsonButton").addEventListener("click", () => {
       state.jsonMode = !state.jsonMode;
       if (state.jsonMode) {

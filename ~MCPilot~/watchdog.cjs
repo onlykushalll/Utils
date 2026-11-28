@@ -862,13 +862,14 @@ const api = http.createServer(async (req, res) => {
   if ((pathname === "/" || pathname === "/status") && req.method === "GET") {
     pruneBrokerLeases();
     const memory = process.memoryUsage();
+    const isAuthed = equalSecret(bearerToken(req), token);
     return send(res, 200, {
       status: "healthy", service: "mcpilot-watchdog", version: "4.0.0", build: WATCHDOG_BUILD,
       uptimeSeconds: Math.round(process.uptime()), pid: process.pid,
       elevated: WATCHDOG_ELEVATED,
       deelevatedChildren: USE_DEELEVATED,
       activeAdminLeases: adminBrokerLeases.size,
-      tokenFingerprint: crypto.createHash("sha256").update(token).digest("hex").slice(0, 16),
+      ...(isAuthed ? { tokenFingerprint: crypto.createHash("sha256").update(token).digest("hex").slice(0, 16) } : {}),
       ramUsageMb: (memory.rss / 1048576).toFixed(2), heapUsedMb: (memory.heapUsed / 1048576).toFixed(2),
       tunnelId, tunnelEnabled, externalTunnelDetected, mcpilotHealthy: lastHealth, healthFailures, lastHealthAt,
       managedPids: { mcpilot: currentServerPid(), tunnel: currentTunnelPid() },

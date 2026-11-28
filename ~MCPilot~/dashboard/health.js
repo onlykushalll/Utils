@@ -8,6 +8,8 @@
     lastLanesKey: "",
     lastSeenSeq: 0,
     initializedFeed: false,
+    connected: true,
+    carrierRaf: 0,
     reducedMotion: window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
   };
 
@@ -63,12 +65,68 @@
       group.appendChild(path);
     };
 
-    // Clients -> Edge
-    addCurve(164, 336, 0);
+    // Clients -> Edge (3 symmetric client channels so left & right halves are visibly linked)
+    [-26, 0, 26].forEach(off => addCurve(164, 328, off));
 
     // Edge -> MCPilot Origin (matching exact active tunnel connection count)
     const spread = lanes === 1 ? [0] : Array.from({ length: lanes }, (_, i) => -36 + (i * 72) / (lanes - 1));
-    spread.forEach(off => addCurve(484, 654, off));
+    spread.forEach(off => addCurve(492, 654, off));
+  }
+
+  function quadPoint(x1, x2, offset, t) {
+    const cx = (x1 + x2) / 2;
+    const cy = 78 + offset;
+    const mt = 1 - t;
+    return {
+      x: mt * mt * x1 + 2 * mt * t * cx + t * t * x2,
+      y: mt * mt * 78 + 2 * mt * t * cy + t * t * 78
+    };
+  }
+
+  function startAmbientCarrier() {
+    if (state.reducedMotion || state.carrierRaf) return;
+    const layer = $("carrierLayer");
+    if (!layer) return;
+
+    const makeOrb = cls => {
+      const c = document.createElementNS(SVG_NS, "circle");
+      c.setAttribute("r", "3.4");
+      c.setAttribute("class", cls);
+      layer.appendChild(c);
+      return c;
+    };
+    const reqLeft = makeOrb("carrier-orb");
+    const reqRight = makeOrb("carrier-orb");
+    const ackOrb = makeOrb("carrier-orb is-return");
+    const cycleMs = 4600;
+    const t0 = performance.now();
+
+    function step(now) {
+      const hidden = !state.connected;
+      [reqLeft, reqRight, ackOrb].forEach(el => { el.style.display = hidden ? "none" : ""; });
+      if (!hidden) {
+        const p1 = ((now - t0) % cycleMs) / cycleMs;
+        const p2 = ((now - t0 + cycleMs * 0.5) % cycleMs) / cycleMs;
+        const pRev = ((now - t0 + cycleMs * 0.25) % cycleMs) / cycleMs;
+
+        // Smooth ambient carrier across Clients <-> Edge (left) and Edge <-> MCPilot (right)
+        const lp = quadPoint(164, 328, -26, p1);
+        reqLeft.setAttribute("cx", lp.x.toFixed(1));
+        reqLeft.setAttribute("cy", lp.y.toFixed(1));
+
+        const rp = quadPoint(492, 654, -12, p2);
+        reqRight.setAttribute("cx", rp.x.toFixed(1));
+        reqRight.setAttribute("cy", rp.y.toFixed(1));
+
+        const ackSeg = pRev < 0.5
+          ? quadPoint(654, 492, 12, pRev / 0.5)
+          : quadPoint(328, 164, 26, (pRev - 0.5) / 0.5);
+        ackOrb.setAttribute("cx", ackSeg.x.toFixed(1));
+        ackOrb.setAttribute("cy", ackSeg.y.toFixed(1));
+      }
+      state.carrierRaf = requestAnimationFrame(step);
+    }
+    state.carrierRaf = requestAnimationFrame(step);
   }
 
   function pulseHalo(id) {
@@ -79,12 +137,50 @@
     el.classList.add("pulse");
   }
 
+  function launchReturnPulse(isError, rightOff, leftOff) {
+    const layer = $("flightLayer");
+    if (!layer || state.reducedMotion) return;
+    const orb = document.createElementNS(SVG_NS, "circle");
+    orb.setAttribute("r", "5.5");
+    orb.setAttribute("class", "carrier-orb " + (isError ? "is-error" : "is-return"));
+    orb.style.opacity = "0.95";
+    layer.appendChild(orb);
+
+    const dur = 1500;
+    const t0 = performance.now();
+    pulseHalo("originHalo");
+    let edgeTriggered = false;
+
+    function frame(now) {
+      const p = Math.min(1, (now - t0) / dur);
+      let pt;
+      if (p < 0.45) {
+        pt = quadPoint(654, 492, rightOff, p / 0.45);
+      } else if (p < 0.55) {
+        if (!edgeTriggered) { edgeTriggered = true; pulseHalo("edgeHalo"); }
+        const k = (p - 0.45) / 0.10;
+        pt = { x: 492 - k * 164, y: 78 };
+      } else {
+        pt = quadPoint(328, 164, leftOff, (p - 0.55) / 0.45);
+      }
+      orb.setAttribute("cx", pt.x.toFixed(1));
+      orb.setAttribute("cy", pt.y.toFixed(1));
+      orb.style.opacity = p > 0.85 ? String((1 - p) / 0.15) : "0.95";
+      if (p < 1) requestAnimationFrame(frame);
+      else {
+        pulseHalo("clientHalo");
+        orb.remove();
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
   function launchRealToolCapsule(item, laneIdx) {
     const layer = $("flightLayer");
     if (!layer || state.reducedMotion) return;
 
     const label = String(item.tool || "tool").slice(0, 18);
-    const width = Math.max(58, Math.min(132, label.length * 6.2 + 18));
+    const width = Math.max(64, Math.min(140, label.length * 6.4 + 20));
     const g = document.createElementNS(SVG_NS, "g");
     g.setAttribute("class", "flight-group");
 
@@ -103,38 +199,38 @@
     g.append(rect, txt);
     layer.appendChild(g);
 
-    const offsets = [-36, -12, 12, 36];
-    const yOff = offsets[laneIdx % offsets.length];
-    const dur = 820;
+    const leftOffsets = [-26, 0, 26];
+    const rightOffsets = [-36, -12, 12, 36];
+    const leftOff = leftOffsets[laneIdx % leftOffsets.length];
+    const rightOff = rightOffsets[laneIdx % rightOffsets.length];
+    const dur = 2600;
     const t0 = performance.now();
 
+    let edgePulsed = false;
     pulseHalo("clientHalo");
-    setTimeout(() => pulseHalo("edgeHalo"), 380);
-    setTimeout(() => pulseHalo("originHalo"), 760);
 
     function frame(now) {
       const p = Math.min(1, (now - t0) / dur);
-      let x = 140;
-      let y = 78;
-      if (p < 0.48) {
-        const k = p / 0.48;
-        x = 150 + k * 255;
-        y = 78 - Math.sin(k * Math.PI) * 14;
+      let pt;
+      if (p < 0.43) {
+        // Phase 1: visibly glide across AI CLIENTS -> CLOUDFLARE EDGE (~1.12s)
+        pt = quadPoint(166, 328, leftOff, p / 0.43);
+      } else if (p < 0.54) {
+        // Phase 2: brief smooth relay across EDGE (~0.29s)
+        if (!edgePulsed) { edgePulsed = true; pulseHalo("edgeHalo"); }
+        const k = (p - 0.43) / 0.11;
+        pt = { x: 328 + k * 164, y: 78 };
       } else {
-        const k = (p - 0.48) / 0.52;
-        const x1 = 415;
-        const x2 = 665;
-        const cx = (x1 + x2) / 2;
-        const cy = 78 + yOff;
-        x = (1 - k) * (1 - k) * x1 + 2 * (1 - k) * k * cx + k * k * x2;
-        y = (1 - k) * (1 - k) * 78 + 2 * (1 - k) * k * cy + k * k * 78;
+        // Phase 3: visibly glide across CLOUDFLARE EDGE -> MCPILOT (~1.19s)
+        pt = quadPoint(492, 654, rightOff, (p - 0.54) / 0.46);
       }
-      g.setAttribute("transform", `translate(${x.toFixed(1)},${y.toFixed(1)})`);
-      g.style.opacity = p > 0.85 ? String((1 - p) / 0.15) : "1";
+      g.setAttribute("transform", `translate(${pt.x.toFixed(1)},${pt.y.toFixed(1)})`);
+      g.style.opacity = p > 0.9 ? String((1 - p) / 0.1) : "1";
       if (p < 1) {
         requestAnimationFrame(frame);
       } else {
         g.remove();
+        launchReturnPulse(item.status === "error", rightOff, leftOff);
       }
     }
     requestAnimationFrame(frame);
@@ -202,6 +298,7 @@
       const connected = tun ? !!tun.connected : true;
       const act = data && data.activity ? data.activity : { totalCalls: 0, activeCount: 0, active: [], recent: [] };
       const degraded = !isOk || (tun && !tun.connected) || rtt > 900;
+      state.connected = isOk && connected;
 
       state.lastData = data;
       if (isOk && typeof data.uptimeSeconds === "number") {
@@ -268,8 +365,14 @@
           .sort((a, b) => a.seq - b.seq);
         newlyArrived.forEach((item, idx) => {
           newSeqSet.add(item.seq);
-          setTimeout(() => launchRealToolCapsule(item, idx), idx * 140);
+          setTimeout(() => launchRealToolCapsule(item, idx), idx * 240);
         });
+      } else {
+        const justFinished = combined.find(x => x.ts && (Date.now() - Date.parse(x.ts)) < 4000);
+        if (justFinished) {
+          newSeqSet.add(justFinished.seq);
+          launchRealToolCapsule(justFinished, 0);
+        }
       }
       state.lastSeenSeq = maxSeq;
       state.initializedFeed = true;
@@ -341,6 +444,7 @@
 
   setInterval(tickUptime, 1000);
   renderConduits(1, true, false);
+  startAmbientCarrier();
   runProbe();
-  setInterval(runProbe, 1000);
+  setInterval(runProbe, 750);
 })();
