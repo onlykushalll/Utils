@@ -1,10 +1,17 @@
-MCPILOT QUICK START
+MCPILOT QUICK START — Authored & Maintained by Kushal (Copyright © 2026)
 
-1. Extract this folder to a permanent location.
-2. Run SETUP.bat once. Setup creates a protected key and one limited-privilege logon task.
-3. Open http://127.0.0.1:7878/app when you want the control room. A private-LAN device can use http://<MCPilot-PC-LAN-IP>:7878/app.
-4. Run START.bat to start MCPilot in the background without opening a browser; open http://127.0.0.1:7878/app when you want the control room. Run STOP.bat to stop MCPilot only.
+Windows (10/11, x64 & ARM64 — Smart App Control Safe):
+1. Extract this ZIP to a permanent local folder (no admin rights required).
+2. Double-click SETUP.cmd (or SETUP.bat). It unblocks ZIP file marks automatically,
+   installs official signed Node.js LTS & Cloudflare cloudflared if missing,
+   creates a protected per-machine .mcpilot-token, lets you enable an instant
+   Cloudflare Quick HTTPS Tunnel (*.trycloudflare.com) or Tunnel Token,
+   runs --self-check, and launches MCPilot cleanly.
+3. Open http://127.0.0.1:7878/app or the printed public tunnel URL.
+4. Use START.cmd / STOP.cmd to start or stop only MCPilot.
 
-The watchdog checks MCPilot every 15 seconds and restarts only its own child processes. The browser app uses the existing server and adds no separate server process.
+macOS & Linux:
+1. Extract this ZIP and run: chmod +x setup.sh && ./setup.sh
+2. Use ./start.sh and ./stop.sh to manage the background supervisor.
 
-The ZIP excludes keys, PC2 profiles, OAuth registrations, logs, and tunnel credentials. Remote dashboard access requires the MCPilot key. Configure Cloudflare credentials only if this machine needs a tunnel.
+Zero custom unsigned .exe binaries or machine secrets are included in this ZIP.

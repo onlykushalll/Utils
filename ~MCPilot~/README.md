@@ -1,6 +1,6 @@
 # MCPilot
 
-MCPilot is a Windows-first MCP server with local tools, a native Rust Win32 accelerator (`bin/mcpilot-native.exe`), streaming file transfer, OAuth 2.1 authorization, and a lightweight browser control room. Build **4.4.0** exposes 103 tools over stdio and Streamable HTTP (supporting `?profile=core`, `?toolsets=`, `search_tools`, JSON-RPC batch arrays, `unlimited: true` uncapped reads, and warm PowerShell + Rust pooling), including separate `terminal_powershell`, `terminal_cmd`, `terminal_execute_command`, and `desktop_launch_process` tools alongside `web_search` and `web_fetch`.
+MCPilot is a Windows-first MCP server with local tools, a native Rust Win32 accelerator (`bin/mcpilot-native.exe`), streaming file transfer, OAuth 2.1 authorization, and a lightweight browser control room. Build **4.4.0** exposes 104 tools over stdio and Streamable HTTP (supporting `?profile=core`, `?toolsets=`, `search_tools`, JSON-RPC batch arrays, `unlimited: true` uncapped reads, and warm PowerShell + Rust pooling), including separate `terminal_powershell`, `terminal_cmd`, `terminal_execute_command`, `terminal_run_code`, and `desktop_launch_process` tools alongside `web_search` and `web_fetch`.
 
 ## Control room
 
@@ -9,13 +9,13 @@ Open `http://127.0.0.1:7878/app` on this machine. For another device on your pri
 The control room has four main areas: **Home**, **Tools**, **PC2**, and **Activity**. A compact Settings menu contains security and configuration controls. It includes:
 
 - Live server and watchdog status, plus the Cloudflare tunnel state
-- Searchable 103-tool catalog with schema-based inputs and confirmation for actions that change the PC
+- Searchable 104-tool catalog with schema-based inputs and confirmation for actions that change the PC
 - One PC2 workspace for remote calls, connection status, and verified file sending/receiving
 - Recent activity and server logs
 - Settings for browser origins, upload limits, request logging, and log rotation
 - Subtle status and progress motion that respects reduced-motion preferences
 
-Run `node mcpilot.cjs --self-check` to verify that all 103 registered tools have handlers and valid required-field schemas. Legacy tool names (`terminal_powershell_run`, `shell_execute`, `capture_web_screenshot`, `run_shell`, etc.) remain supported transparently as aliases. The catalog consolidates duplicate scrapers and keeps clean domain separation (`terminal_*`, `desktop_*`, `file_*`, `web_*`, `system_*`, `utils_*`, `admin_*`). `web_search` and `web_fetch` are built in, need no separate server process, and block private or reserved network targets. Background process output is capped at 256 KiB per process so a long-running command cannot grow MCPilot's memory without limit.
+Run `node mcpilot.cjs --self-check` to verify that all 104 registered tools have handlers and valid required-field schemas. Legacy tool names (`terminal_powershell_run`, `shell_execute`, `capture_web_screenshot`, `run_shell`, etc.) remain supported transparently as aliases. The catalog consolidates duplicate scrapers and keeps clean domain separation (`terminal_*`, `desktop_*`, `file_*`, `web_*`, `system_*`, `utils_*`, `admin_*`). `web_search` and `web_fetch` are built in, need no separate server process, and block private or reserved network targets. Background process output is capped at 256 KiB per process so a long-running command cannot grow MCPilot's memory without limit.
 
 - **Two-Tier Privilege Separation & Mandatory Admin Gate:** Run `scripts\Configure-Elevation.ps1` once from an Administrator PowerShell prompt so `MCPilot_Watchdog` runs with `RunLevel Highest` as a local privileged broker (`127.0.0.1:27878`), while `mcpilot.cjs` (`node.exe`) and `cloudflared.exe` are spawned de-elevated at Medium Integrity (`BUILTIN\Administrators` disabled) via `bin\mcpilot-native.exe --run-deelevated`. Normal tool calls run at zero-latency directly in MCPilot; all admin actions (`registry_*`, `service_*`, `scheduled_task_create`, `env_set`, `kill_port`, `kill_process`, and `elevated: true`) strictly require `toggle_admin_mode` with a 15-minute sliding idle auto-lock (`MCPILOT_ADMIN_IDLE_MS`).
 - **Salted Admin Password Gate, Process & Command Protection:** When `.mcpilot-admin-hash` (salted `scrypt` hash) is present, enabling `toggle_admin_mode` requires the admin password guarded by progressive global and per-IP brute-force lockout. Core runtime/watchdog/native/tunnel PIDs and processes are protected against self/peer termination, and destructive/offensive commands (LSASS/credential dumps, security tampering, boot/hive destruction, token/key reads) are banned in `commandPolicy`. Both `/app` login, admin unlock, and `/authorize` OAuth consent disable browser password autofill (`autocomplete="one-time-code"` with CSS dot masking).
@@ -67,9 +67,17 @@ HTTP requests use `Authorization: Bearer <MCPILOT_KEY>`. Do not put credentials 
 - Public web fetch tools reject private, local, and reserved network addresses, including redirect targets.
 - Local configuration and OAuth client registrations are ignored by portable packaging.
 
-## Portable package
+## Portable package & cross-system installer
 
-`MCPilot-Shareable.zip` is intended for a separate machine. `MCPilot-Shareable/SETUP.bat` creates a new per-machine key, restricts it to the current Windows account and SYSTEM, registers one limited-privilege logon task, and starts MCPilot without opening the UI. The ZIP excludes machine-specific keys, PC2 profiles, OAuth registrations, logs, and Cloudflare credentials. Configure tunnel credentials on the destination PC only if remote access is needed.
+Visit `/download` on any running MCPilot instance (or tunnel URL) for smart OS-aware installation across **Windows (10/11, x64 & ARM64, Smart App Control safe)**, **macOS**, and **Linux**:
+
+- **Zero-EXE / Smart App Control safe:** `MCPilot-Portable.zip` contains zero custom unsigned `.exe` binaries — installers run solely through trusted OS interpreters (`cmd.exe`, `powershell.exe`, `bash`) and official vendor-signed runtimes (`OpenJS.NodeJS.LTS`, `Cloudflare.cloudflared`).
+- **One-line terminal deploy:** `irm https://<your-host>/install.ps1 | iex` (Windows) or `curl -fsSL https://<your-host>/install.sh | bash` (macOS / Linux) auto-installs dependencies, verifies SHA-256 checksums, provisions a Cloudflare Tunnel (`trycloudflare.com` quick HTTPS tunnel out of the box, Cloudflared Tunnel Token, or `cloudflared tunnel login`), runs `--self-check`, and starts MCPilot cleanly.
+
+## License & authorship
+
+Authored and maintained by **Kushal**.  
+Copyright © 2026 Kushal. Released under the [MIT License](LICENSE).
 
 ## Project structure
 

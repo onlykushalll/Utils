@@ -22,5 +22,6 @@ powercfg /change hibernate-timeout-ac 0
 powercfg /change monitor-timeout-ac 10
 powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 0
 powercfg /setacvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0
+powercfg /setdcvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0
 powercfg /setactive SCHEME_CURRENT
-'done: secrets locked, no sleep on AC, Wi-Fi at max performance on AC'
+'done: secrets locked, no sleep on AC, Wi-Fi at max performance on AC/DC'

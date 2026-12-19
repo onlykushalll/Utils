@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const http = require("http");
 const https = require("https");
 const crypto = require("crypto");
@@ -144,16 +145,31 @@ async function assertPublicWebTarget(target) {
 }
 
 function getChromeExe() {
-  const p1 = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-  const p2 = "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe";
-  if (fs.existsSync(p1)) return p1;
-  if (fs.existsSync(p2)) return p2;
-  return null;
+  if (process.platform === "win32") {
+    const localApp = process.env.LOCALAPPDATA || "";
+    const candidates = [
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      localApp ? path.join(localApp, "Google", "Chrome", "Application", "chrome.exe") : "",
+      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+      localApp ? path.join(localApp, "Microsoft", "Edge", "Application", "msedge.exe") : ""
+    ].filter(Boolean);
+    return candidates.find(p => fs.existsSync(p)) || null;
+  }
+  const unixCandidates = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+  return unixCandidates.find(p => fs.existsSync(p)) || null;
 }
 
 function createWebTools({ rt, sec, logDir, ok, err, replaceFileAtomically }) {
   const PUBLIC_WEB_AGENTS = new Map();
   let activeHttpPort = Number(process.env.MCPILOT_PORT) || 7878;
+
+  function resolveToolPath(p) {
+    const s = String(p || "").trim();
+    if (!s) return "";
+    return rt.resolveHostPath ? rt.resolveHostPath(s) : path.resolve(rt.expandHostPath ? rt.expandHostPath(s) : s);
+  }
 
   function setActiveHttpPort(port) {
     activeHttpPort = port;
@@ -265,34 +281,74 @@ function createWebTools({ rt, sec, logDir, ok, err, replaceFileAtomically }) {
     },
 
     web_screenshot: async a => {
+      let userDataDir = "";
+      let psScript = "";
       try {
         const targetUrl = a.url;
         if (!targetUrl) return err("url parameter is required.");
-        const savePath = path.resolve(a.save_path || path.join(logDir, `screenshot-${Date.now()}.png`));
+        const rawSave = String(a.save_path || "").trim();
+        let savePath = rawSave ? resolveToolPath(rawSave) : path.join(logDir, `screenshot-${Date.now()}.png`);
+        if (rawSave && (/[\\/]$/.test(rawSave) || (fs.existsSync(savePath) && fs.statSync(savePath).isDirectory()))) {
+          savePath = path.join(savePath, `screenshot-${Date.now()}.png`);
+        }
         const blocked = rt.pathPolicy("overwrite", savePath);
         if (blocked) return err(blocked);
         const chromeExe = getChromeExe();
-        if (!chromeExe) return err("Google Chrome executable not found on host machine.");
+        if (!chromeExe) return err("Google Chrome or Microsoft Edge executable not found on host machine.");
         const parsed = new URL(targetUrl);
         if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
           return err("Screenshot URL must use HTTP or HTTPS and must not embed credentials.");
         }
         await assertPublicWebTarget(parsed);
         fs.mkdirSync(path.dirname(savePath), { recursive: true });
-        await new Promise((resolve, reject) => {
-          const cp = execFile(chromeExe, ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=1280,1024", `--screenshot=${savePath}`, targetUrl], { windowsHide: true, timeout: 0 }, e => {
-            clearTimeout(timer);
-            if (e && !fs.existsSync(savePath)) reject(e);
-            else resolve();
+        userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpilot-webshot-ud-"));
+        const browserArgs = [
+          "--headless=new",
+          `--user-data-dir=${userDataDir}`,
+          "--no-first-run",
+          "--no-default-browser-check",
+          "--disable-gpu",
+          "--hide-scrollbars",
+          "--window-size=1280,1024",
+          `--screenshot=${savePath}`,
+          parsed.href
+        ];
+        if (process.platform === "win32") {
+          const escPs = s => String(s).replace(/'/g, "''");
+          psScript = path.join(os.tmpdir(), `mcpilot-ws-${Date.now()}-${Math.random().toString(36).slice(2)}.ps1`);
+          const argLiterals = browserArgs.map(arg => `'${escPs(arg)}'`).join(",");
+          const scriptBody = [
+            `$exe = '${escPs(chromeExe)}'`,
+            `$argList = @(${argLiterals})`,
+            `$p = Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden -PassThru -Wait`,
+            "if ($p.ExitCode -ne 0 -and -not (Test-Path -LiteralPath '" + escPs(savePath) + "' -PathType Leaf)) { throw ('Headless browser exited with code ' + $p.ExitCode) }"
+          ].join("\r\n");
+          fs.writeFileSync(psScript, rt.PS_BOM + scriptBody, { encoding: "utf8" });
+          const psRes = await rt.runPsFile(psScript, { windowsHide: true }, 25000);
+          if (psRes.error && !fs.existsSync(savePath)) {
+            throw new Error((psRes.stderr || psRes.error.message || "Headless browser launch failed.").trim());
+          }
+        } else {
+          await new Promise((resolve, reject) => {
+            const cp = execFile(chromeExe, browserArgs, { windowsHide: true, timeout: 0 }, e => {
+              clearTimeout(timer);
+              if (e && !fs.existsSync(savePath)) reject(e);
+              else resolve();
+            });
+            const timer = setTimeout(() => { rt.killProcessTree(cp.pid); reject(new Error("Headless browser timed out.")); }, 20000);
           });
-          const timer = setTimeout(() => { rt.killProcessTree(cp.pid); reject(new Error("Headless Chrome timed out.")); }, 20000);
-        });
+        }
         if (fs.existsSync(savePath)) {
-          return ok(`✅ Web Screenshot captured successfully via Google Chrome!\nSaved to: ${savePath}`);
+          const stat = fs.statSync(savePath);
+          const browserName = /msedge\.exe$/i.test(chromeExe) ? "Microsoft Edge" : "Google Chrome";
+          return ok(`✅ Web Screenshot captured successfully via ${browserName} (${stat.size.toLocaleString()} bytes)!\nSaved to: ${savePath}`);
         }
         return err("Screenshot command executed but output file was not created.");
       } catch (e) {
         return err("Screenshot failed: " + e.message);
+      } finally {
+        if (psScript) try { fs.unlinkSync(psScript); } catch {}
+        if (userDataDir) try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
       }
     },
     capture_web_screenshot: async a => webTools.web_screenshot(a),
@@ -555,14 +611,21 @@ function createWebTools({ rt, sec, logDir, ok, err, replaceFileAtomically }) {
       let timer;
       let tempPath = "";
       try {
-        const destination = path.resolve(a.destination || "");
         if (!a.url || !a.destination) return err("Both url and destination are required.");
-        await fs.promises.mkdir(path.dirname(destination), { recursive: true });
-        tempPath = path.join(path.dirname(destination), "." + path.basename(destination) + ".mcpilot-download-" + crypto.randomBytes(8).toString("hex") + ".part");
         const target = new URL(a.url);
         if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) {
           return err("Only HTTP or HTTPS URLs without embedded credentials are supported.");
         }
+        const rawDest = String(a.destination || "").trim();
+        let destination = resolveToolPath(rawDest);
+        if (/[\\/]$/.test(rawDest) || (fs.existsSync(destination) && fs.statSync(destination).isDirectory())) {
+          const base = decodeURIComponent(path.posix.basename(target.pathname || "") || "").replace(/[\\/:*?"<>|\0]/g, "_").trim();
+          destination = path.join(destination, (base && base !== "." && base !== "..") ? base : `download-${Date.now()}.bin`);
+        }
+        const blocked = rt.pathPolicy("overwrite", destination);
+        if (blocked) return err(blocked);
+        await fs.promises.mkdir(path.dirname(destination), { recursive: true });
+        tempPath = path.join(path.dirname(destination), "." + path.basename(destination) + ".mcpilot-download-" + crypto.randomBytes(8).toString("hex") + ".part");
         const controller = new AbortController();
         timer = setTimeout(() => controller.abort(), Math.min(Math.max(Number(a.timeout_ms) || 60000, 1000), 300000));
         const response = await fetchPublicResponse(target, { signal: controller.signal });

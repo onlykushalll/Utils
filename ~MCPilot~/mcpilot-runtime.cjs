@@ -22,7 +22,7 @@ const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 // try-line => UTF-8 stdout (default is the OEM code page, which turns non-ASCII output into '?').
 const PS_PRELUDE = "\uFEFFtry{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}; $ProgressPreference='SilentlyContinue'\r\n"; // kept for compatibility (4.1)
 const PS_BOM = "\uFEFF";
-function psArgs(file) { return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "try{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}; $ProgressPreference='SilentlyContinue'; & '" + String(file).replace(/'/g, "''") + "'; exit $LASTEXITCODE"]; }
+function psArgs(file) { return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "try{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}; $ProgressPreference='SilentlyContinue'; & '" + String(file).replace(/'/g, "''") + "'; if(-not $? -and -not $LASTEXITCODE){exit 1}; exit $LASTEXITCODE"]; }
 
 function withContext(ctx, fn) { return als.run(ctx, fn); }
 function getContext() { return als.getStore() || {}; }
@@ -52,8 +52,24 @@ function pickShell(cmd, requested) {
 const sessions = new Map();
 let seq = 0;
 
-function appendOutput(s, text) {
+function appendStreamSlice(current, chunk) {
+  const next = current + chunk;
+  return next.length > MAX_BUFFER ? next.slice(-MAX_BUFFER) : next;
+}
+function appendOutput(s, text, isErr = false) {
   if (!text) return;
+  if (isErr) {
+    s.stderr = appendStreamSlice(s.stderr, text);
+    const tagged = String(text).split(/(\r?\n)/).map((part, idx) => {
+      if (idx % 2 === 1 || !part) return part;
+      const atLineStart = idx === 0 ? s._atErrLineStart : true;
+      return atLineStart ? "[stderr] " + part : part;
+    }).join("");
+    s._atErrLineStart = /\r?\n$/.test(text);
+    text = tagged;
+  } else {
+    s.stdout = appendStreamSlice(s.stdout, text);
+  }
   s.total += text.length;
   s.all += text;
   s.unread += text;
@@ -67,7 +83,7 @@ function startSession(command, opts = {}) {
   if (runningNow >= maxRunning) throw new Error("Too many running processes (" + runningNow + "/" + maxRunning + "). Use list_sessions and force_terminate to clean up.");
   const shell = IS_WIN ? pickShell(command, opts.shell) : "bash";
   const stdio = [opts.interactive ? "pipe" : "ignore", "pipe", "pipe"];
-  const cwd = opts.cwd || undefined;
+  const cwd = opts.cwd ? resolveHostPath(opts.cwd) : undefined;
   let child, scriptFile = null;
   if (!IS_WIN) {
     child = spawn("/bin/bash", ["-lc", command], { cwd, stdio, detached: true });
@@ -84,8 +100,8 @@ function startSession(command, opts = {}) {
     fs.writeFileSync(scriptFile, PS_BOM + command, "utf8");
     child = spawn("powershell.exe", psArgs(scriptFile), { cwd, stdio, windowsHide: true });
   }
-  const s = { pid: child.pid || -(++seq), child, command: String(command), shell, owner: opts.owner || getContext().adminSessionKey || "shared", startedAt: Date.now(), endedAt: null, exited: false, exitCode: null, signal: null,
-    all: "", unread: "", total: 0, truncated: false, unreadCut: false, waiters: [], timers: [], hardTimedOut: false };
+  const s = { pid: child.pid || -(++seq), child, command: String(command), shell, owner: opts.owner || getContext().adminSessionKey || "shared", startedAt: Date.now(), endedAt: null, exited: false, exitCode: null, signal: null, spawnError: null,
+    all: "", unread: "", stdout: "", stderr: "", _atErrLineStart: true, total: 0, truncated: false, unreadCut: false, waiters: [], timers: [], hardTimedOut: false };
   const finish = (code, signal) => {
     if (s.exited) return;
     s.exited = true; s.exitCode = code; s.signal = signal; s.endedAt = Date.now();
@@ -94,9 +110,9 @@ function startSession(command, opts = {}) {
     const t = setTimeout(() => sessions.delete(s.pid), RETAIN_MS); if (t.unref) t.unref();
     s.waiters.splice(0).forEach(fn => fn());
   };
-  if (child.stdout) { child.stdout.setEncoding("utf8"); child.stdout.on("data", t => appendOutput(s, t)); }
-  if (child.stderr) { child.stderr.setEncoding("utf8"); child.stderr.on("data", t => appendOutput(s, "[stderr] " + t)); }
-  child.on("error", e => { appendOutput(s, "[spawn error] " + e.message + "\n"); finish(null, null); });
+  if (child.stdout) { child.stdout.setEncoding("utf8"); child.stdout.on("data", t => appendOutput(s, t, false)); }
+  if (child.stderr) { child.stderr.setEncoding("utf8"); child.stderr.on("data", t => appendOutput(s, t, true)); }
+  child.on("error", e => { s.spawnError = (e.code ? e.code + ": " : "") + e.message; appendOutput(s, "[spawn error] " + e.message + "\n"); finish(null, null); });
   child.on("exit", (code, signal) => { s.exitCode = code; s.signal = signal; const t = setTimeout(() => finish(code, signal), 1500); if (t.unref) t.unref(); s.timers.push(t); });
   child.on("close", (code, signal) => finish(code, signal));
   if (opts.hardMs) {
@@ -142,6 +158,25 @@ function statusLine(s) {
   const secs = Math.round(((s.endedAt || Date.now()) - s.startedAt) / 1000);
   if (!s.exited) return "[PID " + s.pid + " running " + secs + "s]";
   return "[PID " + s.pid + " finished: " + (s.exitCode === null ? "signal " + s.signal : "exit code " + s.exitCode) + " after " + secs + "s]";
+}
+function listSessionsStructured() {
+  const now = Date.now();
+  return [...sessions.values()]
+    .map(s => ({
+      pid: s.pid,
+      running: !s.exited,
+      exited: !!s.exited,
+      shell: s.shell || "powershell",
+      owner: s.owner ? String(s.owner).slice(0, 24) : "shared",
+      startedAt: new Date(s.startedAt).toISOString(),
+      endedAt: s.endedAt ? new Date(s.endedAt).toISOString() : null,
+      elapsedSec: Math.max(0, Math.round(((s.endedAt || now) - s.startedAt) / 1000)),
+      exitCode: s.exitCode,
+      signal: s.signal,
+      hardTimedOut: !!s.hardTimedOut,
+      command: String(s.command || "").replace(/\s+/g, " ").trim().slice(0, 140)
+    }))
+    .sort((a, b) => Number(b.running) - Number(a.running) || b.pid - a.pid);
 }
 async function readText(s, a = {}) {
   const wait = clamp(Number(a.timeout_ms) || 5000, 0, 30000);
@@ -238,17 +273,19 @@ function editText(text, oldStr, newStr, expected) {
   return { ok: true, count: expected === "first" ? 1 : found.length, text: (bom ? "\uFEFF" : "") + out, diff: diffPreview(body, out) };
 }
 function editFile(file, oldStr, newStr, expected) {
-  const r = editText(fs.readFileSync(file, "utf8"), oldStr, newStr, expected);
-  if (r.ok) { snapshot(file, "edit"); fs.writeFileSync(file, r.text, "utf8"); }
+  const target = resolveHostPath(file) || path.resolve(String(file));
+  const r = editText(fs.readFileSync(target, "utf8"), oldStr, newStr, expected);
+  if (r.ok) { snapshot(target, "edit"); fs.writeFileSync(target, r.text, "utf8"); }
   return r;
 }
 
 function readFileCapped(p, { maxBytes = 60000, offset = 0 } = {}) {
-  const secErr = secretReadPolicy("read", p);
+  const target = resolveHostPath(p) || path.resolve(String(p));
+  const secErr = secretReadPolicy("read", target);
   if (secErr) return { ok: false, error: secErr };
-  const st = fs.statSync(p);
+  const st = fs.statSync(target);
   if (st.isDirectory()) return { ok: false, error: "Is a directory" };
-  const fd = fs.openSync(p, "r");
+  const fd = fs.openSync(target, "r");
   try {
     const len = Math.min(maxBytes, Math.max(0, st.size - offset));
     const buf = Buffer.alloc(len);
@@ -321,14 +358,14 @@ const PS_BOOT = [
   "    $sbErr = [System.Text.StringBuilder]::new()",
   "    $objs = [System.Collections.ArrayList]::new()",
   "    foreach ($item in @($res)) {",
-  "      if ($item -is [System.Management.Automation.ErrorRecord]) { [void]$sbErr.AppendLine($item.ToString()) }",
+  "      if ($item -is [System.Management.Automation.ErrorRecord]) { [void]$sbErr.AppendLine(($item | Out-String -Width 4096).TrimEnd()) }",
   "      elseif ($null -ne $item) { [void]$objs.Add($item) }",
   "    }",
   "    if ($objs.Count -gt 0) { $outText = ($objs | Out-String -Width 4096) }",
   "    $errText = $sbErr.ToString().Trim()",
   "    if ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $okFlag = $false }",
   "    if ($errText -and -not $outText.Trim()) { $okFlag = $false }",
-  "  } catch { $okFlag = $false; $errText = $_.Exception.Message } finally { try { Set-Location -LiteralPath $__mcpBaseLoc } catch {}; $ErrorActionPreference = 'Continue' }",
+  "  } catch { $okFlag = $false; $pos = if ($_.InvocationInfo -and $_.InvocationInfo.PositionMessage) { \"`n\" + $_.InvocationInfo.PositionMessage } else { '' }; $errText = ($_.Exception.Message + $pos).Trim() } finally { try { Set-Location -LiteralPath $__mcpBaseLoc } catch {}; $ErrorActionPreference = 'Continue' }",
   "  $payload = ([PSCustomObject]@{ ok = $okFlag; out = $outText; err = $errText; code = [int]$global:LASTEXITCODE } | ConvertTo-Json -Compress)",
   "  [Console]::Out.WriteLine('__MCPILOT_RES__' + $rid + ':' + $payload)",
   "  [Console]::Out.Flush()",
@@ -468,9 +505,12 @@ function runPsPooled(script, timeoutMs = 120000) {
 let _nativeProc = null;
 let _nativeSeq = 0;
 let _nativeBuf = "";
+let _nativeBlocked = false;
+let _nativeOkCount = 0;
 const _nativePending = new Map();
 
 function nativeBinaryPath() {
+  if (_nativeBlocked) return null;
   const candidate = process.env.MCPILOT_NATIVE_BIN || path.join(__dirname, "bin", "mcpilot-native.exe");
   return IS_WIN && fs.existsSync(candidate) ? candidate : null;
 }
@@ -499,7 +539,18 @@ function ensureNativeWorker() {
   if (_nativeProc && _nativeProc.exitCode === null && !_nativeProc.killed) return _nativeProc;
   const bin = nativeBinaryPath();
   if (!bin) return null;
-  const child = spawn(bin, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  let child;
+  try {
+    child = spawn(bin, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  } catch (e) {
+    // Gracefully disable native binary if blocked by Smart App Control, WDAC, or architecture mismatch
+    _nativeBlocked = true;
+    return null;
+  }
+  child.on("error", () => {
+    if (_nativeOkCount === 0) _nativeBlocked = true;
+    if (_nativeProc === child) resetNativeWorker("Native Win32 worker failed to start.");
+  });
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", chunk => {
     _nativeBuf += chunk;
@@ -510,6 +561,7 @@ function ensureNativeWorker() {
       if (!line) continue;
       try {
         const msg = JSON.parse(line);
+        _nativeOkCount += 1;
         const entry = _nativePending.get(msg.id);
         if (!entry) continue;
         _nativePending.delete(msg.id);
@@ -519,7 +571,8 @@ function ensureNativeWorker() {
       } catch {}
     }
   });
-  child.on("exit", () => {
+  child.on("exit", code => {
+    if (_nativeOkCount === 0 && code !== 0) _nativeBlocked = true;
     if (_nativeProc === child) resetNativeWorker("Native Win32 worker exited unexpectedly.");
   });
   child.stdin.on("error", () => {});
@@ -617,13 +670,13 @@ function getPolicy() {
 }
 
 // ---- guards for destructive file operations ----
-const normPath = p => path.resolve(String(p)).replace(/[\\/]+$/, "").toLowerCase();
+const normPath = p => path.resolve(expandHostPath(p) || String(p)).replace(/[\\/]+$/, "").toLowerCase();
 const inside = (p, root) => p === root || p.startsWith(root + "\\");
 function pathPolicy(op, target) {
   if (!target) return null;
   const pol = getPolicy();
   if (pol.protect === false) return null;
-  const abs = path.resolve(String(target));
+  const abs = path.resolve(expandHostPath(target) || String(target));
   const low = normPath(abs);
   for (const a of (pol.allowPaths || [])) if (inside(low, normPath(a))) return null;
   if (/^[a-z]:$/.test(low) || low === "") return "Refused: " + op + " on a drive root.";
@@ -642,7 +695,8 @@ function pathPolicy(op, target) {
       }
     }
   }
-  const folders = [process.env.ProgramData, path.parse(abs).root + "Users", home, path.join(home, "Documents"), path.join(home, "Desktop"), path.join(home, "Downloads"), path.join(home, "AppData"), path.join(home, "OneDrive"), __dirname, ...(pol.protectedPaths || [])].filter(Boolean);
+  const kf = getKnownFolders();
+  const folders = [process.env.ProgramData, path.parse(abs).root + "Users", home, path.join(home, "Documents"), path.join(home, "Desktop"), path.join(home, "Downloads"), path.join(home, "AppData"), path.join(home, "OneDrive"), kf.desktop, kf.documents, kf.downloads, kf.pictures, __dirname, ...(pol.protectedPaths || [])].filter(Boolean);
   for (const f of folders) if (low === normPath(f)) return "Refused: " + op + " on the protected folder " + abs + " itself (files inside it can still be changed).";
   return null;
 }
@@ -651,7 +705,7 @@ function secretReadPolicy(op, target) {
   if (!target) return null;
   const pol = getPolicy();
   if (pol.protect === false || pol.allowSecretRead === true) return null;
-  const abs = path.resolve(String(target));
+  const abs = path.resolve(expandHostPath(target) || String(target));
   const low = normPath(abs);
   const home = os.homedir();
   for (const s of [path.join(home, ".ssh"), path.join(home, ".cloudflared"), path.join(home, ".mcpilot")]) {
@@ -791,7 +845,7 @@ function audit(rec) {
 }
 
 // ---- ?profile=core|dev|web|desktop|full: slim tool sets for small local models or task-focused sessions ----
-const CORE_TOOLS = new Set(["read_files", "read_file_lines", "list_directory", "tree_view", "search_files", "get_file_info", "file_exists", "exists", "write_file", "edit_block", "replace_file_content", "create_directory", "move_file", "copy_file", "delete_file", "execute_command", "powershell_run", "cmd_run", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions", "list_processes", "system_info", "web_fetch", "web_search", "time_now", "get_mcpilot_logs", "search_tools", "toggle_admin_mode", "check_admin_status", "tunnel_diagnostics"]);
+const CORE_TOOLS = new Set(["read_files", "read_file_lines", "list_directory", "tree_view", "search_files", "get_file_info", "file_exists", "exists", "write_file", "edit_block", "replace_file_content", "create_directory", "move_file", "copy_file", "delete_file", "execute_command", "powershell_run", "cmd_run", "run_code", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions", "list_processes", "system_info", "web_fetch", "web_search", "time_now", "get_mcpilot_logs", "search_tools", "toggle_admin_mode", "check_admin_status", "tunnel_diagnostics"]);
 const PROFILE_CATEGORIES = {
   dev: new Set(["files", "terminal", "utilities"]),
   web: new Set(["web", "utilities"]),
@@ -846,4 +900,493 @@ async function withPathLocks(paths, fn) {
   return runAt(0);
 }
 
-module.exports = { BUILD, PS_BOM, psArgs, getPolicy, pathPolicy, secretReadPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, runCommand, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, hasNativeHelper, runNative, resetNativeWorker, auditSummary, withLock, withPathLocks, normPath };
+// ---- Structured codeblock & script-file runner (clean stdout/stderr/exitCode/OS errors) ----
+const CODE_MAX_STREAM_BYTES = 2 * 1024 * 1024;
+const EXT_RUNTIME_MAP = {
+  ".ps1": "powershell",
+  ".bat": "cmd",
+  ".cmd": "cmd",
+  ".py": "python",
+  ".pyw": "python",
+  ".js": "node",
+  ".mjs": "node",
+  ".cjs": "node",
+  ".sh": "bash",
+  ".bash": "bash"
+};
+const RUNTIME_EXT_MAP = {
+  powershell: ".ps1",
+  cmd: ".cmd",
+  python: ".py",
+  node: ".js",
+  bash: ".sh"
+};
+
+function parseCliArgs(rawArgs) {
+  if (Array.isArray(rawArgs)) return rawArgs.map(v => String(v));
+  const text = String(rawArgs || "").trim();
+  if (!text) return [];
+  const out = [];
+  let cur = "";
+  let quote = "";
+  let inToken = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && (text[i + 1] === '"' || text[i + 1] === "\\")) {
+        cur += text[++i];
+      } else if (ch === quote) {
+        quote = "";
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) { out.push(cur); cur = ""; inToken = false; }
+      continue;
+    }
+    if (ch === "\\" && (text[i + 1] === '"' || text[i + 1] === "'")) {
+      cur += text[++i];
+      inToken = true;
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken || cur) out.push(cur);
+  return out;
+}
+
+function detectCodeRuntime(code, requestedRuntime, filePath) {
+  const req = String(requestedRuntime || "auto").trim().toLowerCase();
+  if (req && req !== "auto") {
+    const aliases = { pwsh: "powershell", ps: "powershell", ps1: "powershell", js: "node", nodejs: "node", py: "python", batch: "cmd", sh: "bash" };
+    const norm = aliases[req] || req;
+    return RUNTIME_EXT_MAP[norm] ? norm : null;
+  }
+  if (filePath) {
+    const ext = path.extname(String(filePath)).toLowerCase();
+    return EXT_RUNTIME_MAP[ext] || null;
+  }
+  const src = String(code || "");
+  if (IS_WIN && PS_HINT.test(src)) return "powershell";
+  if (/\b(console\.(log|error|warn)|require\s*\(|module\.exports|process\.(argv|exit|env|cwd))\b/.test(src)) return "node";
+  if (/^\s*(?:def\s+\w+\s*\(|from\s+[A-Za-z_]\w*\s+import\s+|import\s+(?:sys|os|json|math|pathlib|re|subprocess|datetime)\b)/m.test(src) ||
+      (/^\s*print\s*\(/m.test(src) && !/\$[A-Za-z_]/.test(src))) return "python";
+  if (!IS_WIN) return "bash";
+  return pickShell(src, "auto");
+}
+
+function isUsableBinary(filePath, { rejectWindowsApps = false } = {}) {
+  try {
+    if (!filePath) return false;
+    const low = path.resolve(filePath).toLowerCase();
+    if (rejectWindowsApps && low.includes("\\microsoft\\windowsapps\\")) return false;
+    const st = fs.statSync(filePath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function scanPathForBinaries(names) {
+  const pathEnv = String(process.env.PATH || process.env.Path || "");
+  const dirs = pathEnv.split(path.delimiter).map(d => d.trim()).filter(Boolean);
+  const found = [];
+  for (const dir of dirs) {
+    for (const name of names) {
+      found.push(path.join(dir, name));
+    }
+  }
+  return found;
+}
+
+function resolveRuntimeExecutable(runtime) {
+  if (runtime === "node") {
+    return { ok: true, exe: process.execPath, prefixArgs: [] };
+  }
+  if (runtime === "powershell") {
+    if (!IS_WIN) {
+      const candidates = ["/usr/bin/pwsh", "/usr/local/bin/pwsh", ...scanPathForBinaries(["pwsh"])];
+      const hit = candidates.find(p => isUsableBinary(p)) || "pwsh";
+      return { ok: true, exe: hit, prefixArgs: [] };
+    }
+    const sysPs = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    return { ok: true, exe: isUsableBinary(sysPs) ? sysPs : "powershell.exe", prefixArgs: [] };
+  }
+  if (runtime === "cmd") {
+    if (!IS_WIN) return { ok: false, spawnError: "UNSUPPORTED_OS", error: "CMD runtime is only available on Windows hosts." };
+    const comspec = process.env.ComSpec || path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+    return { ok: true, exe: comspec, prefixArgs: [] };
+  }
+  if (runtime === "python") {
+    if (process.env.MCPILOT_PYTHON && isUsableBinary(process.env.MCPILOT_PYTHON, { rejectWindowsApps: IS_WIN })) {
+      return { ok: true, exe: path.resolve(process.env.MCPILOT_PYTHON), prefixArgs: ["-u"] };
+    }
+    if (!IS_WIN) {
+      const hit = [...scanPathForBinaries(["python3", "python"]), "/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"].find(p => isUsableBinary(p));
+      return hit
+        ? { ok: true, exe: path.resolve(hit), prefixArgs: ["-u"] }
+        : { ok: false, spawnError: "RUNTIME_NOT_FOUND", error: "Python interpreter (python3/python) was not found in PATH." };
+    }
+    const localApp = process.env.LOCALAPPDATA || "";
+    const progFiles = process.env.ProgramFiles || "C:\\Program Files";
+    const dynamicDirs = [];
+    for (const root of [path.join(localApp, "Programs", "Python"), path.join(localApp, "Python"), progFiles, "C:\\"]) {
+      try {
+        if (!root || !fs.existsSync(root)) continue;
+        for (const ent of fs.readdirSync(root)) {
+          if (/^python\d*/i.test(ent)) {
+            dynamicDirs.push(path.join(root, ent, "python.exe"));
+            dynamicDirs.push(path.join(root, ent, "bin", "python.exe"));
+          }
+        }
+      } catch {}
+    }
+    const candidates = [
+      ...scanPathForBinaries(["python.exe", "python3.exe"]),
+      path.join(localApp, "Python", "bin", "python.exe"),
+      ...dynamicDirs
+    ];
+    const hit = candidates.find(p => isUsableBinary(p, { rejectWindowsApps: true }));
+    if (hit) return { ok: true, exe: path.resolve(hit), prefixArgs: ["-u"] };
+    const pyLauncher = [path.join(process.env.SystemRoot || "C:\\Windows", "py.exe"), ...scanPathForBinaries(["py.exe"])].find(p => isUsableBinary(p, { rejectWindowsApps: true }));
+    if (pyLauncher) return { ok: true, exe: path.resolve(pyLauncher), prefixArgs: ["-3", "-u"] };
+    return {
+      ok: false,
+      spawnError: "RUNTIME_NOT_FOUND",
+      error: "Python interpreter is not installed on this machine (Microsoft Store WindowsApps alias stubs are skipped)."
+    };
+  }
+  if (runtime === "bash") {
+    if (!IS_WIN) return { ok: true, exe: "/bin/bash", prefixArgs: [] };
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const gitBash = [path.join(pf, "Git", "bin", "bash.exe"), path.join(pf, "Git", "usr", "bin", "bash.exe"), path.join(pf86, "Git", "bin", "bash.exe")].find(p => isUsableBinary(p));
+    if (gitBash) return { ok: true, exe: path.resolve(gitBash), prefixArgs: [] };
+    const sysRoot = (process.env.SystemRoot || "C:\\Windows").toLowerCase();
+    const pathBash = scanPathForBinaries(["bash.exe"]).find(p => isUsableBinary(p, { rejectWindowsApps: true }) && !path.resolve(p).toLowerCase().startsWith(sysRoot + "\\system32\\"));
+    if (pathBash) return { ok: true, exe: path.resolve(pathBash), prefixArgs: [] };
+    return { ok: false, spawnError: "RUNTIME_NOT_FOUND", error: "Bash shell (Git Bash) was not found on this Windows host." };
+  }
+  return { ok: false, spawnError: "UNSUPPORTED_RUNTIME", error: "Unsupported runtime: " + runtime };
+}
+
+function sanitizedCodeEnv() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^MCPILOT_(TOKEN|ADMIN|WATCHDOG|INTERNAL|AUTH|SECRET)/i.test(key)) delete env[key];
+  }
+  env.PYTHONIOENCODING = "utf-8";
+  env.PYTHONUTF8 = "1";
+  env.NO_COLOR = "1";
+  return env;
+}
+
+function formatCmdArgToken(arg) {
+  const s = String(arg || "");
+  if (!s) return '""';
+  if (/[\s"&|<>^()!]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+function psArgsWithParams(file, scriptArgs = []) {
+  const escapedFile = String(file).replace(/'/g, "''");
+  const argTokens = (scriptArgs || []).map(a => "'" + String(a).replace(/'/g, "''") + "'");
+  const callExpr = "& '" + escapedFile + "'" + (argTokens.length ? " " + argTokens.join(" ") : "");
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    "try{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}; $ProgressPreference='SilentlyContinue'; " +
+      callExpr +
+      "; if(-not $? -and -not $LASTEXITCODE){exit 1}; exit $LASTEXITCODE"
+  ];
+}
+
+function pickExistingWinDir(candidates) {
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c) && fs.statSync(c).isDirectory()) return path.resolve(c);
+    } catch {}
+  }
+  return candidates.find(Boolean) ? path.resolve(candidates.find(Boolean)) : os.homedir();
+}
+
+function getKnownFolders() {
+  const home = os.homedir();
+  const od = process.env.OneDrive || process.env.OneDriveConsumer || (IS_WIN ? path.join(home, "OneDrive") : "");
+  const desktop = IS_WIN
+    ? pickExistingWinDir([od && path.join(od, "Desktop"), path.join(home, "Desktop")])
+    : path.join(home, "Desktop");
+  const downloads = pickExistingWinDir([path.join(home, "Downloads"), od && path.join(od, "Downloads")]);
+  const documents = IS_WIN
+    ? pickExistingWinDir([od && path.join(od, "Documents"), path.join(home, "Documents")])
+    : path.join(home, "Documents");
+  const pictures = IS_WIN
+    ? pickExistingWinDir([od && path.join(od, "Pictures"), path.join(home, "Pictures")])
+    : path.join(home, "Pictures");
+  const drives = [];
+  if (IS_WIN) {
+    for (let c = 67; c <= 90; c++) {
+      const root = String.fromCharCode(c) + ":\\";
+      try { if (fs.existsSync(root)) drives.push(root); } catch {}
+    }
+  } else {
+    drives.push("/");
+  }
+  return {
+    desktop,
+    downloads,
+    documents,
+    pictures,
+    home,
+    workspace: path.resolve(process.cwd()),
+    drives
+  };
+}
+
+function expandHostPath(rawPath) {
+  let text = String(rawPath || "").trim();
+  if (!text) return "";
+  const aliasMatch = text.match(/^@(desktop|downloads|documents|pictures|home|workspace|mcpilot)(?:[\\/](.*))?$/i);
+  if (aliasMatch) {
+    const folders = getKnownFolders();
+    const key = aliasMatch[1].toLowerCase() === "mcpilot" ? "workspace" : aliasMatch[1].toLowerCase();
+    const base = folders[key] || folders.home;
+    const rest = aliasMatch[2] || "";
+    return rest ? path.join(base, rest) : base;
+  }
+  const tildeKnown = text.match(/^~[\\/](desktop|downloads|documents|pictures)(?:[\\/](.*))?$/i);
+  if (tildeKnown) {
+    const folders = getKnownFolders();
+    const base = folders[tildeKnown[1].toLowerCase()] || path.join(os.homedir(), tildeKnown[1]);
+    const rest = tildeKnown[2] || "";
+    return rest ? path.join(base, rest) : base;
+  }
+  if (text === "~") return os.homedir();
+  if (text.startsWith("~/") || text.startsWith("~\\")) {
+    text = path.join(os.homedir(), text.slice(2));
+  }
+  text = text.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, name) => {
+    if (/^MCPILOT_(TOKEN|ADMIN|WATCHDOG|INTERNAL|AUTH|SECRET)/i.test(name)) return m;
+    const val = process.env[name] ?? process.env[name.toUpperCase()];
+    return val !== undefined ? String(val) : m;
+  });
+  return text;
+}
+
+function resolveHostPath(rawPath) {
+  const expanded = expandHostPath(rawPath);
+  return expanded ? path.resolve(expanded) : "";
+}
+
+function runCodeStructured(opts = {}) {
+  const started = Date.now();
+  const hasFile = typeof opts.filePath === "string" && opts.filePath.trim().length > 0;
+  const targetType = hasFile ? "file" : "codeblock";
+  const expandedFile = hasFile ? expandHostPath(opts.filePath.trim()) : "";
+  const resolvedFile = expandedFile ? path.resolve(expandedFile) : null;
+  const runtime = detectCodeRuntime(opts.code, opts.runtime, resolvedFile);
+  const args = parseCliArgs(opts.args);
+  const timeoutMs = clamp(Number(opts.timeoutMs) || 60000, 1000, 600000);
+
+  let effectiveCwd = process.cwd();
+  if (typeof opts.cwd === "string" && opts.cwd.trim()) {
+    effectiveCwd = path.resolve(expandHostPath(opts.cwd.trim()));
+  } else if (resolvedFile) {
+    effectiveCwd = path.dirname(resolvedFile);
+  }
+
+  const baseResult = (extra) => ({
+    ok: false,
+    targetType,
+    runtime: runtime || String(opts.runtime || "auto"),
+    executable: null,
+    filePath: resolvedFile,
+    cwd: effectiveCwd,
+    args,
+    elevated: !!opts.elevated,
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    spawnError: null,
+    durationMs: Date.now() - started,
+    stdout: "",
+    stderr: "",
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    error: null,
+    ...extra
+  });
+
+  if (!runtime) {
+    return Promise.resolve(baseResult({
+      spawnError: "UNSUPPORTED_TYPE",
+      error: resolvedFile
+        ? `Unsupported file extension '${path.extname(resolvedFile) || "(none)"}'. Supported: ${Object.keys(EXT_RUNTIME_MAP).join(", ")}. Specify runtime explicitly if needed.`
+        : `Unsupported runtime '${String(opts.runtime || "")}'. Supported: auto, powershell, cmd, python, node, bash.`
+    }));
+  }
+
+  try {
+    const cwdStat = fs.statSync(effectiveCwd);
+    if (!cwdStat.isDirectory()) {
+      return Promise.resolve(baseResult({ spawnError: "ENOTDIR", error: `Working directory is not a folder: ${effectiveCwd}` }));
+    }
+  } catch (e) {
+    return Promise.resolve(baseResult({ spawnError: e.code || "ENOENT", error: `Working directory error: ${e.message}` }));
+  }
+
+  if (resolvedFile) {
+    try {
+      const fStat = fs.statSync(resolvedFile);
+      if (!fStat.isFile()) {
+        return Promise.resolve(baseResult({ spawnError: "EISDIR", error: `Target path is not a regular file: ${resolvedFile}` }));
+      }
+    } catch (e) {
+      return Promise.resolve(baseResult({ spawnError: e.code || "ENOENT", error: `Target file error: ${e.message}` }));
+    }
+  } else if (typeof opts.code !== "string" || !opts.code.trim()) {
+    return Promise.resolve(baseResult({ spawnError: "EINVAL", error: "Provide non-empty 'code' or a valid 'file_path'." }));
+  }
+
+  const binInfo = resolveRuntimeExecutable(runtime);
+  if (!binInfo.ok) {
+    return Promise.resolve(baseResult({ spawnError: binInfo.spawnError || "RUNTIME_NOT_FOUND", error: binInfo.error }));
+  }
+
+  let tempScript = null;
+  let targetScript = resolvedFile;
+  if (!targetScript) {
+    const ext = RUNTIME_EXT_MAP[runtime] || ".txt";
+    tempScript = path.join(os.tmpdir(), `mcpilot-code-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
+    try {
+      let body = String(opts.code || "");
+      if (runtime === "powershell") body = PS_BOM + body;
+      else if (runtime === "cmd") body = "@echo off\r\n" + body.replace(/\r?\n/g, "\r\n") + "\r\n";
+      fs.writeFileSync(tempScript, body, "utf8");
+      targetScript = tempScript;
+    } catch (e) {
+      return Promise.resolve(baseResult({ executable: binInfo.exe, spawnError: e.code || "EIO", error: `Could not stage temporary script: ${e.message}` }));
+    }
+  }
+
+  const cleanupTemp = () => {
+    if (tempScript) { try { fs.unlinkSync(tempScript); } catch {} }
+  };
+
+  let spawnArgs;
+  const spawnOpts = { cwd: effectiveCwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: sanitizedCodeEnv() };
+  if (runtime === "powershell") {
+    spawnArgs = IS_WIN
+      ? psArgsWithParams(targetScript, args)
+      : ["-NoProfile", "-NonInteractive", "-File", targetScript, ...args];
+  } else if (runtime === "cmd") {
+    const joined = args.map(formatCmdArgToken).join(" ");
+    const cmdLine = `"chcp 65001>nul & call "${targetScript.replace(/"/g, "")}"${joined ? " " + joined : ""}"`;
+    spawnArgs = ["/d", "/s", "/c", cmdLine];
+    spawnOpts.windowsVerbatimArguments = true;
+  } else {
+    spawnArgs = [...(binInfo.prefixArgs || []), targetScript, ...args];
+  }
+
+  return new Promise(resolve => {
+    let settled = false;
+    let timedOut = false;
+    let spawnErr = null;
+    let outBuf = "";
+    let errBuf = "";
+    let outTrunc = false;
+    let errTrunc = false;
+    let child;
+    try {
+      child = spawn(binInfo.exe, spawnArgs, spawnOpts);
+    } catch (e) {
+      cleanupTemp();
+      resolve(baseResult({ executable: binInfo.exe, spawnError: (e.code ? e.code + ": " : "") + e.message, error: e.message }));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child && child.pid) killProcessTree(child.pid);
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupTemp();
+      const durationMs = Date.now() - started;
+      const stdout = outBuf + (outTrunc ? "\n[stdout truncated at 2 MiB]" : "");
+      const stderr = errBuf + (errTrunc ? "\n[stderr truncated at 2 MiB]" : "");
+      const psErrRecord = runtime === "powershell" && code === 0 && /(?:FullyQualifiedErrorId\s*:|CategoryInfo\s*:|At .+:\d+\s+char:\d+)/.test(stderr);
+      const effectiveCode = psErrRecord ? 1 : (typeof code === "number" ? code : null);
+      const okFlag = !timedOut && !spawnErr && !psErrRecord && code === 0;
+      let errMsg = null;
+      if (!okFlag) {
+        if (timedOut) errMsg = `Execution timed out after ${Math.round(timeoutMs / 1000)}s.`;
+        else if (spawnErr) errMsg = spawnErr;
+        else if (stderr.trim()) errMsg = stderr.trim().slice(0, 4000);
+        else if (signal) errMsg = `Process terminated by signal ${signal}.`;
+        else errMsg = `Process exited with code ${effectiveCode}.`;
+      }
+      resolve(baseResult({
+        ok: okFlag,
+        executable: binInfo.exe,
+        exitCode: effectiveCode,
+        signal: signal || null,
+        timedOut,
+        spawnError: spawnErr,
+        durationMs,
+        stdout,
+        stderr,
+        stdoutTruncated: outTrunc,
+        stderrTruncated: errTrunc,
+        error: errMsg
+      }));
+    };
+
+    if (child.stdout) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", chunk => {
+        if (outBuf.length < CODE_MAX_STREAM_BYTES) {
+          const room = CODE_MAX_STREAM_BYTES - outBuf.length;
+          if (chunk.length <= room) outBuf += chunk;
+          else { outBuf += chunk.slice(0, room); outTrunc = true; }
+        } else {
+          outTrunc = true;
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", chunk => {
+        if (errBuf.length < CODE_MAX_STREAM_BYTES) {
+          const room = CODE_MAX_STREAM_BYTES - errBuf.length;
+          if (chunk.length <= room) errBuf += chunk;
+          else { errBuf += chunk.slice(0, room); errTrunc = true; }
+        } else {
+          errTrunc = true;
+        }
+      });
+    }
+    child.on("error", e => {
+      spawnErr = (e.code ? e.code + ": " : "") + e.message;
+      finish(null, null);
+    });
+    child.on("close", (code, signal) => finish(code, signal));
+  });
+}
+
+module.exports = { BUILD, PS_BOM, psArgs, getKnownFolders, expandHostPath, resolveHostPath, getPolicy, pathPolicy, secretReadPolicy, commandPolicy, protectedPid, snapshot, applyStaticKeyPolicy, audit, newId, filterToolDefs, stats, PS_PRELUDE, SSE_KEEPALIVE_MS, SSE_SWITCH_MS, withContext, getContext, killProcessTree, pickShell, startSession, waitSession, takeUnread, statusLine, getSession, noSuchPid, readText, interact, killSession, listSessions, listSessionsStructured, runCommand, runCodeStructured, raceTimeout, editText, editFile, readFileCapped, capResult, pickTool, dnsWithFallback, runPsFile, runPsPooled, hasNativeHelper, runNative, resetNativeWorker, auditSummary, withLock, withPathLocks, normPath };

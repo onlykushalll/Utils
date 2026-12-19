@@ -16,11 +16,12 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
   const liveActiveCalls = new Map();
   const liveRecentTransfers = [];
 
-  function getWatchdogStatus(timeoutMs = 1200) {
+  function getWatchdogStatus(timeoutMs = 1200, withAuth = false) {
     return new Promise(resolve => {
-      const request = http.get(`${wdBase}/status`, { timeout: timeoutMs }, response => {
+      const headers = withAuth && authToken ? { Authorization: "Bearer " + authToken } : {};
+      const request = http.get(`${wdBase}/status`, { timeout: timeoutMs, headers }, response => {
         let body = "";
-        response.on("data", chunk => { if (body.length < 65536) body += chunk; });
+        response.on("data", chunk => { if (body.length < 131072) body += chunk; });
         response.on("end", () => {
           try {
             if (response.statusCode !== 200) return resolve({ reachable: false });
@@ -149,6 +150,57 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
     });
   }
 
+  function getWatchdogJson(pathname, timeoutMs = 3000) {
+    return new Promise(resolve => {
+      const request = http.get(`${wdBase}/${pathname.replace(/^\/+/, "")}`, {
+        timeout: timeoutMs,
+        headers: { Authorization: "Bearer " + authToken }
+      }, response => {
+        let body = "";
+        response.on("data", chunk => { if (body.length < 524288) body += chunk; });
+        response.on("end", () => {
+          try {
+            const data = JSON.parse(body || "{}");
+            resolve({ ok: response.statusCode >= 200 && response.statusCode < 300, statusCode: response.statusCode, data });
+          } catch {
+            resolve({ ok: false, statusCode: response.statusCode || 502, error: "Invalid JSON response from watchdog." });
+          }
+        });
+      });
+      request.on("error", error => resolve({ ok: false, statusCode: 503, error: error.message }));
+      request.on("timeout", () => { request.destroy(); resolve({ ok: false, statusCode: 504, error: "The local watchdog timed out." }); });
+    });
+  }
+
+  function postWatchdogJson(action, payload = {}, timeoutMs = 5000) {
+    return new Promise(resolve => {
+      const raw = JSON.stringify(payload || {});
+      const request = http.request(`${wdBase}/${action.replace(/^\/+/, "")}`, {
+        method: "POST",
+        timeout: timeoutMs,
+        headers: {
+          Authorization: "Bearer " + authToken,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(raw)
+        }
+      }, response => {
+        let body = "";
+        response.on("data", chunk => { if (body.length < 65536) body += chunk; });
+        response.on("end", () => {
+          try {
+            const data = JSON.parse(body || "{}");
+            resolve({ ok: response.statusCode >= 200 && response.statusCode < 300, statusCode: response.statusCode, data });
+          } catch {
+            resolve({ ok: false, statusCode: response.statusCode || 502, error: "Invalid JSON response from watchdog." });
+          }
+        });
+      });
+      request.on("error", error => resolve({ ok: false, statusCode: 503, error: error.message }));
+      request.on("timeout", () => { request.destroy(); resolve({ ok: false, statusCode: 504, error: "The local watchdog timed out." }); });
+      request.end(raw);
+    });
+  }
+
   return {
     getWatchdogStatus,
     sanitizeTunnelPublic,
@@ -157,7 +209,12 @@ function createHealthService({ catalog, authToken, watchdogPort = 27878 }) {
     endLiveTransfer,
     getLiveActivitySnapshot,
     restartManagedServer: () => postWatchdogAction("restart"),
-    stopManagedServices: () => postWatchdogAction("stop")
+    stopManagedServices: () => postWatchdogAction("stop"),
+    switchTunnelProtocol: (protocol) => postWatchdogJson("tunnel/protocol", { protocol }, 22000),
+    rolloverTunnel: () => postWatchdogJson("tunnel/rollover", {}, 22000),
+    probeTunnelNow: () => postWatchdogJson("tunnel/probe", {}, 15000),
+    setTunnelMode: (payload) => postWatchdogJson("tunnel/mode", payload, 5000),
+    getWatchdogLogs: (source = "incidents", lines = 150) => getWatchdogJson(`logs?source=${encodeURIComponent(String(source))}&lines=${encodeURIComponent(String(lines))}`, 3000)
   };
 }
 

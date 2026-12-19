@@ -8,9 +8,26 @@ const https = require("https");
 const crypto = require("crypto");
 const { execFile } = require("child_process");
 
-function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, hashFile, replaceFileAtomically, ok, err }) {
+function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, hashFile, replaceFileAtomically, expandHostPath = p => String(p || "").trim(), getKnownFolders = null, ok, err }) {
   const PEER_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 24, maxFreeSockets: 8, timeout: 60000 });
   const PEER_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 24, maxFreeSockets: 8, timeout: 60000 });
+  const TRANSIENT_NET_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ECONNABORTED"]);
+  const TRANSIENT_HTTP_STATUS = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
+  const peerTelemetry = {
+    totalRequests: 0,
+    retries: 0,
+    transientErrors: 0,
+    failures: 0,
+    consecutiveFails: 0,
+    ewmaLatencyMs: 0,
+    lastOkAt: null,
+    lastErrAt: null,
+    lastStatusCode: null,
+    lastError: null
+  };
+  function getPeerTelemetry() {
+    return { ...peerTelemetry };
+  }
 
   function normalizePeerBaseUrl(value) {
     let parsed;
@@ -72,21 +89,20 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
     catch (error) { if (error.code !== "ENOENT") throw error; }
   }
 
-  function peerRequest(profile, route, options = {}) {
-    const target = new URL(route.replace(/^\//, ""), profile.url.replace(/\/$/, "") + "/");
-    const client = target.protocol === "https:" ? https : http;
-    const body = options.body === undefined ? null : Buffer.from(JSON.stringify(options.body));
+  function peerRequestOnce(target, client, profile, method, body, timeoutMs, useFreshSocket) {
     return new Promise((resolve, reject) => {
       let settled = false;
       const finish = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+      const headers = {
+        Authorization: "Bearer " + profile.token,
+        Accept: "application/json",
+        ...(body ? { "Content-Type": "application/json", "Content-Length": body.length } : {}),
+        ...(useFreshSocket ? { Connection: "close" } : {})
+      };
       const request = client.request(target, {
-        method: options.method || "GET",
-        agent: target.protocol === "https:" ? PEER_HTTPS_AGENT : PEER_HTTP_AGENT,
-        headers: {
-          Authorization: "Bearer " + profile.token,
-          Accept: "application/json",
-          ...(body ? { "Content-Type": "application/json", "Content-Length": body.length } : {})
-        }
+        method,
+        agent: useFreshSocket ? false : (target.protocol === "https:" ? PEER_HTTPS_AGENT : PEER_HTTP_AGENT),
+        headers
       }, response => {
         const chunks = [];
         let size = 0;
@@ -99,30 +115,105 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
           chunks.push(chunk);
         });
         response.on("end", () => {
+          const code = Number(response.statusCode || 0);
           const text = Buffer.concat(chunks).toString("utf8");
           let payload;
           try { payload = text ? JSON.parse(text) : {}; }
-          catch { return finish(reject, new Error(`PC2 returned invalid JSON (HTTP ${response.statusCode || 0}).`)); }
-          if (response.statusCode < 200 || response.statusCode >= 300) {
-            const message = typeof payload.error === "string" ? payload.error.slice(0, 1000) : `PC2 returned HTTP ${response.statusCode}.`;
-            return finish(reject, new Error(message));
+          catch {
+            const errObj = new Error(`PC2 returned invalid JSON (HTTP ${code}).`);
+            errObj.statusCode = code;
+            errObj.transient = TRANSIENT_HTTP_STATUS.has(code);
+            return finish(reject, errObj);
+          }
+          if (code < 200 || code >= 300) {
+            const message = typeof payload.error === "string" ? payload.error.slice(0, 1000) : `PC2 returned HTTP ${code}.`;
+            const errObj = new Error(message);
+            errObj.statusCode = code;
+            errObj.transient = TRANSIENT_HTTP_STATUS.has(code);
+            return finish(reject, errObj);
           }
           finish(resolve, payload);
         });
         response.on("error", error => finish(reject, error));
       });
-      request.setTimeout(Math.min(Math.max(Number(options.timeoutMs) || 15000, 1000), 300000), () => request.destroy(new Error("PC2 request timed out.")));
-      request.on("error", error => finish(reject, error));
+      request.setTimeout(timeoutMs, () => {
+        const toErr = new Error("PC2 request timed out.");
+        toErr.code = "ETIMEDOUT";
+        toErr.transient = true;
+        request.destroy(toErr);
+      });
+      request.on("error", error => {
+        if (TRANSIENT_NET_CODES.has(error.code) || /socket hang up/i.test(error.message || "")) {
+          error.transient = true;
+        }
+        finish(reject, error);
+      });
       if (body) request.write(body);
       request.end();
     });
   }
 
+  async function peerRequest(profile, route, options = {}) {
+    const target = new URL(route.replace(/^\//, ""), profile.url.replace(/\/$/, "") + "/");
+    const client = target.protocol === "https:" ? https : http;
+    const method = String(options.method || "GET").toUpperCase();
+    const body = options.body === undefined ? null : Buffer.from(JSON.stringify(options.body));
+    const totalBudgetMs = Math.min(Math.max(Number(options.timeoutMs) || 15000, 1000), 300000);
+    const idempotent = method === "GET" || method === "HEAD" || options.retryable === true;
+    const maxRetries = idempotent ? Math.min(2, Math.max(0, Number(options.retries ?? 2))) : 0;
+    const deadline = Date.now() + totalBudgetMs;
+
+    peerTelemetry.totalRequests += 1;
+    let lastError = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const remaining = deadline - Date.now();
+      if (attempt > 0 && remaining < 1000) break;
+      const t0 = Date.now();
+      try {
+        const payload = await peerRequestOnce(target, client, profile, method, body, Math.max(1000, remaining), attempt > 0);
+        const elapsed = Math.max(1, Date.now() - t0);
+        peerTelemetry.consecutiveFails = 0;
+        peerTelemetry.lastOkAt = new Date().toISOString();
+        peerTelemetry.lastStatusCode = 200;
+        peerTelemetry.lastError = null;
+        peerTelemetry.ewmaLatencyMs = peerTelemetry.ewmaLatencyMs > 0
+          ? Math.round((peerTelemetry.ewmaLatencyMs * 0.7 + elapsed * 0.3) * 10) / 10
+          : elapsed;
+        return payload;
+      } catch (error) {
+        lastError = error;
+        const isTransient = !!(error.transient || TRANSIENT_NET_CODES.has(error.code) || TRANSIENT_HTTP_STATUS.has(error.statusCode));
+        if (isTransient) peerTelemetry.transientErrors += 1;
+        peerTelemetry.lastStatusCode = error.statusCode || null;
+        if (attempt < maxRetries && isTransient) {
+          const delayMs = attempt === 0 ? 250 : 650;
+          if (deadline - Date.now() > delayMs + 800) {
+            peerTelemetry.retries += 1;
+            await new Promise(r => setTimeout(r, delayMs));
+            continue;
+          }
+        }
+        break;
+      }
+    }
+    peerTelemetry.failures += 1;
+    peerTelemetry.consecutiveFails += 1;
+    peerTelemetry.lastErrAt = new Date().toISOString();
+    peerTelemetry.lastError = lastError ? lastError.message : "PC2 request failed.";
+    throw lastError;
+  }
+
   async function transfer_file_tunnel(a) {
+    let action = "pull";
+    let resolvedLocal = "";
+    let remoteInput = "";
     try {
-      const action = a.action || "pull";
-      const remoteUrl = (a.remote_url || "").replace(/\/+$/, "");
-      if (!remoteUrl) return err("Missing 'remote_url' parameter (e.g. 'https://pc2.kushalneedsmcp.online').");
+      action = String(a.action || "pull").toLowerCase();
+      const savedPeer = readPeerProfile();
+      const rawRemoteUrl = typeof a.remote_url === "string" ? a.remote_url.trim().replace(/\/+$/, "") : "";
+      const useSavedAlias = !rawRemoteUrl || /^(pc2|peer)$/i.test(rawRemoteUrl);
+      const remoteUrl = useSavedAlias ? (savedPeer?.url || "") : rawRemoteUrl;
+      if (!remoteUrl) return err("Missing 'remote_url' parameter and no saved PC2 connection is configured. Pair PC2 in the PC2 tab or pass remote_url (e.g. 'https://pc2.kushalneedsmcp.online').");
       let remoteOrigin;
       try { remoteOrigin = new URL(remoteUrl); }
       catch { return err("The remote URL is invalid."); }
@@ -131,23 +222,29 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
           (remoteOrigin.protocol !== "https:" && !(remoteOrigin.protocol === "http:" && localRemote))) {
         return err("Use an HTTPS remote URL, or plain HTTP only for a loopback address. Do not put credentials in the URL.");
       }
-      const remoteToken = typeof a.remote_token === "string" ? a.remote_token : "";
-      if (!remoteToken) return err("A remote_token is required. Configure the peer key on the source machine; MCPilot will never reuse its own key for another PC.");
+      const explicitToken = typeof a.remote_token === "string" ? a.remote_token.trim() : "";
+      let remoteToken = explicitToken;
+      if (!remoteToken && savedPeer?.token && savedPeer?.url) {
+        try {
+          if (new URL(savedPeer.url).origin === remoteOrigin.origin) {
+            remoteToken = savedPeer.token;
+          }
+        } catch {}
+      }
+      if (!remoteToken) return err("A remote_token is required when transferring to an unconfigured URL (MCPilot only auto-applies the saved PC2 token to its exact matching PC2 origin and never reuses its own server key).");
       const overwrite = a.overwrite === true;
-      const localPath = a.local_path;
-      const remotePath = a.remote_path;
-      if (!localPath || !remotePath) return err("Both 'local_path' and 'remote_path' are required.");
+      const localInput = typeof a.local_path === "string" ? expandHostPath(a.local_path) : "";
+      remoteInput = typeof a.remote_path === "string" ? a.remote_path.trim() : "";
+      if (!localInput || !remoteInput) return err("Both 'local_path' and 'remote_path' are required.");
 
-      const resolvedLocal = path.resolve(localPath);
+      resolvedLocal = path.resolve(localInput);
+      const localEndsSep = /[\\/]$/.test(localInput);
       const startTime = Date.now();
 
       if (action === "pull") {
-        fs.mkdirSync(path.dirname(resolvedLocal), { recursive: true });
-        if (fs.existsSync(resolvedLocal) && !overwrite) return err("Local destination already exists. Set overwrite=true to replace it.");
-        const stagedLocal = path.join(path.dirname(resolvedLocal), "." + path.basename(resolvedLocal) + ".mcpilot-pull-" + crypto.randomBytes(10).toString("hex") + ".part");
         const client = remoteOrigin.protocol === "https:" ? https : http;
         const infoUrl = new URL(`${remoteUrl}/api/file-info`);
-        infoUrl.searchParams.set("path", remotePath);
+        infoUrl.searchParams.set("path", remoteInput);
         infoUrl.searchParams.set("sha256", "true");
         const remoteInfo = await new Promise((resolve, reject) => {
           let body = "";
@@ -157,20 +254,40 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
               if (body.length > 65536) req.destroy(new Error("Remote file metadata response was too large."));
             });
             res.on("end", () => {
-              if (res.statusCode !== 200) return reject(new Error(`Remote metadata check failed with HTTP ${res.statusCode}.`));
+              if (res.statusCode !== 200) {
+                let errMsg = `Remote file check failed (HTTP ${res.statusCode}).`;
+                try { const p = JSON.parse(body); if (p && p.error) errMsg = p.error; } catch {}
+                return reject(new Error(errMsg));
+              }
               try {
                 const info = JSON.parse(body);
+                if (info && info.isDirectory) {
+                  return reject(new Error(`Source path on remote PC is a folder (${info.path || remoteInput}). Pick a specific file inside it.`));
+                }
                 if (!info.ok || !info.isFile || !Number.isSafeInteger(info.size) || !/^[a-f0-9]{64}$/i.test(info.sha256 || "")) {
                   return reject(new Error("Remote file metadata was incomplete; the local file was not changed."));
                 }
-                resolve({ size: info.size, sha256: info.sha256.toLowerCase() });
+                resolve({ size: info.size, sha256: info.sha256.toLowerCase(), remotePath: info.path || remoteInput });
               } catch { reject(new Error("Remote file metadata was invalid.")); }
             });
           });
           req.on("error", reject);
           req.setTimeout(a.timeout_ms || 300000, () => req.destroy(new Error("Remote metadata check timed out.")));
         });
-        const downloadUrl = `${remoteUrl}/api/download?path=${encodeURIComponent(remotePath)}`;
+
+        const remoteActualPath = remoteInfo.remotePath || remoteInput;
+        const remoteBaseName = path.basename(remoteActualPath);
+        if (localEndsSep || (fs.existsSync(resolvedLocal) && fs.statSync(resolvedLocal).isDirectory())) {
+          resolvedLocal = path.join(resolvedLocal, remoteBaseName);
+        }
+        fs.mkdirSync(path.dirname(resolvedLocal), { recursive: true });
+        if (fs.existsSync(resolvedLocal) && !overwrite) {
+          const resObj = err(`Destination file already exists: ${resolvedLocal}\nEnable 'Replace destination if it exists' (or set overwrite=true) to replace it.`);
+          resObj.meta = { action: "pull", code: "EEXIST", statusCode: 409, exists: true, localPath: resolvedLocal, remotePath: remoteActualPath };
+          return resObj;
+        }
+        const stagedLocal = path.join(path.dirname(resolvedLocal), "." + path.basename(resolvedLocal) + ".mcpilot-pull-" + crypto.randomBytes(10).toString("hex") + ".part");
+        const downloadUrl = `${remoteUrl}/api/download?path=${encodeURIComponent(remoteActualPath)}`;
 
         const result = await new Promise((resolve, reject) => {
           const req = client.get(downloadUrl, { agent: remoteOrigin.protocol === "https:" ? PEER_HTTPS_AGENT : PEER_HTTP_AGENT, headers: { Authorization: "Bearer " + remoteToken } }, res => {
@@ -233,13 +350,25 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
 
         const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.001);
         const speedMBs = (result.bytesReceived / (1024 * 1024) / elapsedSec).toFixed(2);
-        return ok(`✅ [TUNNEL PULL SUCCESSFUL]\nRemote: ${remoteUrl}\nRemote Path: ${remotePath}\nLocal Path: ${resolvedLocal}\nBytes Received: ${result.bytesReceived.toLocaleString()} bytes (${(result.bytesReceived / (1024 * 1024)).toFixed(2)} MB)\nTransfer Duration: ${elapsedSec.toFixed(2)}s\nAverage Speed: ${speedMBs} MB/s\nSHA-256 Checksum: ${result.sha256}`);
+        let desktopNotice = "";
+        if (process.platform === "win32" && typeof getKnownFolders === "function") {
+          const kf = getKnownFolders();
+          const homeDesktop = kf?.home ? path.join(kf.home, "Desktop") : "";
+          if (homeDesktop && kf?.desktop && homeDesktop.toLowerCase() !== kf.desktop.toLowerCase() &&
+              resolvedLocal.toLowerCase().startsWith(homeDesktop.toLowerCase() + path.sep)) {
+            desktopNotice = `\n⚠ Visibility note: Saved into profile Desktop (${homeDesktop}), while Explorer shows OneDrive Desktop (${kf.desktop}). Use '@desktop' or '~/Desktop' next time to land directly on Explorer's Desktop.`;
+          }
+        }
+        const resObj = ok(`✅ [TUNNEL PULL SUCCESSFUL]\nRemote: ${remoteUrl}\nSource (Remote): ${remoteActualPath}\nSaved To (Local): ${resolvedLocal}\nBytes Received: ${result.bytesReceived.toLocaleString()} bytes (${(result.bytesReceived / (1024 * 1024)).toFixed(2)} MB)\nTransfer Duration: ${elapsedSec.toFixed(2)}s\nAverage Speed: ${speedMBs} MB/s\nSHA-256 Checksum: ${result.sha256}${desktopNotice}`);
+        resObj.meta = { action: "pull", localPath: resolvedLocal, remotePath: remoteActualPath, bytesTransferred: result.bytesReceived, sha256: result.sha256 };
+        return resObj;
       } else if (action === "push") {
-        if (!fs.existsSync(resolvedLocal)) return err(`Local file not found: ${resolvedLocal}`);
+        if (!fs.existsSync(resolvedLocal)) return err(`Source file not found on this PC: ${resolvedLocal}`);
         const stat = fs.statSync(resolvedLocal);
-        if (stat.isDirectory()) return err(`Local path is a directory. Please compress it with fast_compress first: ${resolvedLocal}`);
+        if (stat.isDirectory()) return err(`Source path is a folder, not a file: ${resolvedLocal}. Pick a specific file inside it or zip it first.`);
 
         const totalSize = stat.size;
+        const sourceBaseHeader = encodeURIComponent(path.basename(resolvedLocal));
         const chunkSizeMb = Number(a.chunk_size_mb) || 40;
         if (!Number.isFinite(chunkSizeMb) || chunkSizeMb < 1 || chunkSizeMb > 80) return err("chunk_size_mb must be between 1 and 80.");
         const chunkSize = chunkSizeMb * 1024 * 1024;
@@ -249,7 +378,7 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
         const transferId = crypto.randomUUID();
 
         if (totalSize <= chunkSize) {
-          const uploadUrl = `${remoteUrl}/api/upload?mode=write`;
+          const uploadUrl = `${remoteUrl}/api/upload?mode=write&path=${encodeURIComponent(remoteInput)}`;
           const parsedUploadUrl = new URL(uploadUrl);
 
           const result = await new Promise((resolve, reject) => {
@@ -263,7 +392,8 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
                 "Content-Type": "application/octet-stream",
                 "Content-Length": totalSize,
                 "Authorization": "Bearer " + remoteToken,
-                "X-Target-Path": remotePath,
+                ...(/^[\x20-\x7e]+$/.test(remoteInput) ? { "X-Target-Path": remoteInput } : {}),
+                "X-Source-Name": sourceBaseHeader,
                 "X-Transfer-Id": transferId,
                 "X-Transfer-Final": "true",
                 "X-SHA256": expectedSha,
@@ -276,8 +406,18 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
                 try {
                   const parsed = JSON.parse(resBody);
                   if (res.statusCode >= 200 && res.statusCode < 300 && parsed.ok) resolve(parsed);
-                  else reject(new Error(`Remote returned HTTP ${res.statusCode}: ${resBody}`));
-                } catch { reject(new Error(`Remote returned HTTP ${res.statusCode}: ${resBody}`)); }
+                  else {
+                    const msg = parsed.error || `Remote returned HTTP ${res.statusCode}: ${resBody}`;
+                    const eObj = new Error(msg);
+                    eObj.statusCode = res.statusCode;
+                    if (res.statusCode === 409 || /already exists|Destination exists|Confirm overwrite/i.test(msg)) eObj.code = "EEXIST";
+                    reject(eObj);
+                  }
+                } catch {
+                  const eObj = new Error(`Remote returned HTTP ${res.statusCode}: ${resBody}`);
+                  eObj.statusCode = res.statusCode;
+                  reject(eObj);
+                }
               });
             });
             req.on("error", reject);
@@ -286,23 +426,27 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
             readStream.on("error", reject);
           });
 
+          const savedRemote = result.path || remoteInput;
           const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.001);
           const speedMBs = (totalSize / (1024 * 1024) / elapsedSec).toFixed(2);
-          return ok(`✅ [TUNNEL PUSH SUCCESSFUL]\nLocal: ${resolvedLocal}\nRemote: ${remoteUrl}\nRemote Path: ${remotePath}\nBytes Transferred: ${totalSize.toLocaleString()} bytes (${(totalSize / (1024 * 1024)).toFixed(2)} MB)\nTransfer Duration: ${elapsedSec.toFixed(2)}s\nAverage Speed: ${speedMBs} MB/s\nRemote SHA-256: ${result.sha256}`);
+          const resObj = ok(`✅ [TUNNEL PUSH SUCCESSFUL]\nRemote: ${remoteUrl}\nSource (Local): ${resolvedLocal}\nSaved To (Remote): ${savedRemote}\nBytes Transferred: ${totalSize.toLocaleString()} bytes (${(totalSize / (1024 * 1024)).toFixed(2)} MB)\nTransfer Duration: ${elapsedSec.toFixed(2)}s\nAverage Speed: ${speedMBs} MB/s\nRemote SHA-256: ${result.sha256}`);
+          resObj.meta = { action: "push", localPath: resolvedLocal, remotePath: savedRemote, bytesTransferred: totalSize, sha256: result.sha256 };
+          return resObj;
         }
 
         let offset = 0;
         let chunkIndex = 0;
         const totalChunks = Math.ceil(totalSize / chunkSize);
+        let finalChunkRes = null;
 
         while (offset < totalSize) {
           const end = Math.min(offset + chunkSize, totalSize);
           const currentChunkLength = end - offset;
           const mode = offset === 0 ? "write" : "append";
-          const chunkUploadUrl = `${remoteUrl}/api/upload?mode=${mode}&offset=${offset}`;
+          const chunkUploadUrl = `${remoteUrl}/api/upload?mode=${mode}&offset=${offset}&path=${encodeURIComponent(remoteInput)}`;
           const parsedChunkUrl = new URL(chunkUploadUrl);
 
-          await new Promise((resolve, reject) => {
+          finalChunkRes = await new Promise((resolve, reject) => {
             const req = client.request({
               hostname: parsedChunkUrl.hostname,
               port: parsedChunkUrl.port || (protocol === "https:" ? 443 : 80),
@@ -313,7 +457,8 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
                 "Content-Type": "application/octet-stream",
                 "Content-Length": currentChunkLength,
                 "Authorization": "Bearer " + remoteToken,
-                "X-Target-Path": remotePath,
+                ...(/^[\x20-\x7e]+$/.test(remoteInput) ? { "X-Target-Path": remoteInput } : {}),
+                "X-Source-Name": sourceBaseHeader,
                 "X-Transfer-Id": transferId,
                 "X-Transfer-Final": end >= totalSize ? "true" : "false",
                 "X-SHA256": end >= totalSize ? expectedSha : "",
@@ -326,8 +471,18 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
                 try {
                   const p = JSON.parse(resBody);
                   if (res.statusCode >= 200 && res.statusCode < 300 && p.ok) resolve(p);
-                  else reject(new Error(`Chunk ${chunkIndex + 1}/${totalChunks} failed: HTTP ${res.statusCode} ${resBody}`));
-                } catch { reject(new Error(`Chunk ${chunkIndex + 1}/${totalChunks} failed: HTTP ${res.statusCode} ${resBody}`)); }
+                  else {
+                    const msg = p.error || `Chunk ${chunkIndex + 1}/${totalChunks} failed: HTTP ${res.statusCode} ${resBody}`;
+                    const eObj = new Error(msg);
+                    eObj.statusCode = res.statusCode;
+                    if (res.statusCode === 409 || /already exists|Destination exists|Confirm overwrite/i.test(msg)) eObj.code = "EEXIST";
+                    reject(eObj);
+                  }
+                } catch {
+                  const eObj = new Error(`Chunk ${chunkIndex + 1}/${totalChunks} failed: HTTP ${res.statusCode} ${resBody}`);
+                  eObj.statusCode = res.statusCode;
+                  reject(eObj);
+                }
               });
             });
             req.on("error", reject);
@@ -340,14 +495,25 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
           chunkIndex++;
         }
 
+        const savedRemote = (finalChunkRes && finalChunkRes.path) || remoteInput;
         const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.001);
         const speedMBs = (totalSize / (1024 * 1024) / elapsedSec).toFixed(2);
-        return ok(`✅ [TUNNEL CHUNKED PUSH SUCCESSFUL]\nLocal: ${resolvedLocal}\nRemote: ${remoteUrl}\nRemote Path: ${remotePath}\nTotal Chunks Sent: ${totalChunks}\nTotal Transferred: ${totalSize.toLocaleString()} bytes (${(totalSize / (1024 * 1024)).toFixed(2)} MB)\nTransfer Duration: ${elapsedSec.toFixed(2)}s\nAverage Speed: ${speedMBs} MB/s`);
+        const resObj = ok(`✅ [TUNNEL CHUNKED PUSH SUCCESSFUL]\nRemote: ${remoteUrl}\nSource (Local): ${resolvedLocal}\nSaved To (Remote): ${savedRemote}\nTotal Chunks Sent: ${totalChunks}\nTotal Transferred: ${totalSize.toLocaleString()} bytes (${(totalSize / (1024 * 1024)).toFixed(2)} MB)\nTransfer Duration: ${elapsedSec.toFixed(2)}s\nAverage Speed: ${speedMBs} MB/s`);
+        resObj.meta = { action: "push", localPath: resolvedLocal, remotePath: savedRemote, bytesTransferred: totalSize, sha256: expectedSha };
+        return resObj;
       }
 
       return err(`Unknown action: ${action}. Use 'pull' or 'push'.`);
     } catch (e) {
-      return err("Tunnel transfer failed: " + e.message);
+      const resObj = err("Tunnel transfer failed: " + e.message);
+      resObj.meta = {
+        action,
+        ...(e.statusCode ? { statusCode: e.statusCode } : {}),
+        ...(e.code ? { code: e.code } : {}),
+        ...(resolvedLocal ? { localPath: resolvedLocal } : {}),
+        ...(remoteInput ? { remotePath: remoteInput } : {})
+      };
+      return resObj;
     }
   }
 
@@ -357,6 +523,7 @@ function createPeerService({ peerProfileFile, isPrivateNetworkIp, safeEqual, has
     savePeerProfile,
     deletePeerProfile,
     peerRequest,
+    getPeerTelemetry,
     transfer_file_tunnel
   };
 }

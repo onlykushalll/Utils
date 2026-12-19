@@ -17,12 +17,25 @@ $DashboardUrl = "http://127.0.0.1:$McpPort/app"
 
 if (-not (Test-Path -LiteralPath $TokenFile -PathType Leaf)) { throw "MCPilot key file is missing. Run setup; the launcher will not replace the key." }
 if (-not (Test-Path -LiteralPath $WatchdogFile -PathType Leaf)) { throw "MCPilot watchdog is missing from $BaseDir." }
+$NodePath = $null
 $NodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
 if (-not $NodeCommand) { $NodeCommand = Get-Command node -ErrorAction SilentlyContinue }
-if (-not $NodeCommand) { throw "Node.js is required. Install Node.js LTS, then run setup again." }
+if ($NodeCommand -and (Test-Path -LiteralPath $NodeCommand.Source -PathType Leaf)) {
+    $NodePath = $NodeCommand.Source
+} else {
+    foreach ($cand in @(
+        (Join-Path $env:ProgramFiles "nodejs\node.exe"),
+        (Join-Path $env:LOCALAPPDATA "nodejs\node.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe")
+    )) {
+        if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) { $NodePath = $cand; break }
+    }
+}
+if (-not $NodePath) { throw "Node.js is required. Install Node.js LTS, then run setup again." }
 
 if ($Foreground) {
-    & $NodeCommand.Source $WatchdogFile
+    & $NodePath $WatchdogFile
     exit $LASTEXITCODE
 }
 
@@ -55,7 +68,7 @@ if ($watchdog) {
         if ([string]$task.State -ne "Running") { Start-ScheduledTask -TaskName "MCPilot_Watchdog" }
     } else {
         $argument = '"' + $WatchdogFile + '"'
-        Start-Process -FilePath $NodeCommand.Source -ArgumentList $argument -WorkingDirectory $BaseDir -WindowStyle Hidden
+        Start-Process -FilePath $NodePath -ArgumentList $argument -WorkingDirectory $BaseDir -WindowStyle Hidden
     }
 }
 

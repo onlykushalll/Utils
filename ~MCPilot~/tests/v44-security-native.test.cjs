@@ -55,7 +55,9 @@ before(async () => {
       MCPILOT_LOG_DIR: path.join(TMP, "logs"),
       MCPILOT_HOME: path.join(TMP, "home"),
       MCPILOT_POLICY_FILE: path.join(TMP, "policy.json"),
-      MCPILOT_ADMIN_HASH_FILE: HASH_FILE
+      MCPILOT_ADMIN_HASH_FILE: HASH_FILE,
+      MCPILOT_SHORTCUTS_FILE: path.join(TMP, ".mcpilot-shortcuts.json"),
+      MCPILOT_OAUTH_CLIENTS_FILE: path.join(TMP, ".mcpilot-oauth-clients.json")
     }
   });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(BASE + "/health")).ok) return; } catch {} await sleep(200); }
@@ -319,7 +321,7 @@ test("New v4.4 tools & /api/tools mcpName searchability", async () => {
   const toolsRes = await fetch(BASE + "/api/tools", { headers: AUTH });
   assert.equal(toolsRes.status, 200);
   const toolsJson = await toolsRes.json();
-  assert.equal(toolsJson.tools.length, 103);
+  assert.equal(toolsJson.tools.length, 104);
   const cmdTool = toolsJson.tools.find(t => t.name === "cmd_run");
   assert.equal(cmdTool?.mcpName, "terminal_cmd");
   for (const name of ["tunnel_diagnostics", "active_window", "port_owners", "environment_snapshot"]) {
@@ -415,7 +417,7 @@ test("Health endpoint serves animated HTML to browsers and JSON to API/curl/tunn
   const jsonBody = await apiJson.json();
   assert.equal(jsonBody.status, "ok");
   assert.equal(jsonBody.build, "4.4.0");
-  assert.equal(jsonBody.tools, 103);
+  assert.equal(jsonBody.tools, 104);
 
   const curlLike = await fetch(BASE + "/health", { headers: { Accept: "*/*", "User-Agent": "curl/8.7.1" } });
   assert.equal(curlLike.status, 200);
@@ -700,6 +702,18 @@ test("End-to-end Watchdog Broker: de-elevated MCPilot, password unlock, elevated
       });
       assert.equal(elevExec.ok, true, elevExec.content);
       assert.equal(String(elevExec.content).trim().toLowerCase(), "true", "Unlocked elevated execute_command MUST run as Administrator via broker");
+
+      const elevCode = await callBroker("run_code", {
+        runtime: "powershell",
+        code: "Write-Output ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+        elevated: true
+      });
+      assert.equal(elevCode.ok, true, elevCode.content);
+      const elevCodeJson = JSON.parse(elevCode.content);
+      assert.equal(elevCodeJson.ok, true);
+      assert.equal(elevCodeJson.elevated, true);
+      assert.equal(elevCodeJson.exitCode, 0);
+      assert.equal(elevCodeJson.stdout.trim().toLowerCase(), "true");
     }
 
     const relocked = await callBroker("toggle_admin_mode", { enable: false });
@@ -718,4 +732,245 @@ test("End-to-end Watchdog Broker: de-elevated MCPilot, password unlock, elevated
       try { execFileSync("taskkill.exe", ["/PID", String(wdProc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
     }
   }
+});
+
+test("run_code / run_file executes codeblocks and script files with real system errors & security guards", async () => {
+  // 1. Inline Node codeblock with args
+  const nodeOk = await call("run_code", {
+    runtime: "node",
+    code: "console.log('NODE_OK:' + process.argv.slice(2).join('|'));\nconsole.error('minor-stderr');",
+    args: '--flag "hello world"'
+  });
+  assert.equal(nodeOk.ok, true, nodeOk.text);
+  const nodeJson = JSON.parse(nodeOk.text);
+  assert.equal(nodeJson.exitCode, 0);
+  assert.match(nodeJson.stdout, /NODE_OK:--flag\|hello world/);
+  assert.match(nodeJson.stderr, /minor-stderr/);
+
+  // 2. Real Node SyntaxError preserves real OS stderr + non-zero exitCode
+  const nodeErr = await call("run_code", {
+    runtime: "node",
+    code: "const broken = ;"
+  });
+  assert.equal(nodeErr.isError, true);
+  const nodeErrJson = JSON.parse(nodeErr.text);
+  assert.equal(nodeErrJson.ok, false);
+  assert.notEqual(nodeErrJson.exitCode, 0);
+  assert.match(nodeErrJson.stderr, /SyntaxError/);
+
+  // 3. Real PowerShell parser syntax error AND thrown exception return exitCode=1 + real stderr (not swallowed)
+  const psSyntaxErr = await call("terminal_run_code", {
+    runtime: "powershell",
+    code: "function Broken { if ($true) {"
+  });
+  assert.equal(psSyntaxErr.isError, true);
+  const psSyntaxJson = JSON.parse(psSyntaxErr.text);
+  assert.equal(psSyntaxJson.ok, false);
+  assert.equal(psSyntaxJson.exitCode, 1);
+  assert.match(psSyntaxJson.stderr, /ParserError|Missing closing/i);
+
+  const psThrow = await call("run_code", {
+    runtime: "powershell",
+    code: "Write-Output 'before-fail'\nthrow 'real-ps-boom'"
+  });
+  assert.equal(psThrow.isError, true);
+  const psThrowJson = JSON.parse(psThrow.text);
+  assert.equal(psThrowJson.exitCode, 1);
+  assert.match(psThrowJson.stdout, /before-fail/);
+  assert.match(psThrowJson.stderr, /real-ps-boom/);
+
+  // 4. Real CMD exit code & stderr
+  const cmdFail = await call("run_code", {
+    runtime: "cmd",
+    code: "echo CMD_STDOUT\necho CMD_STDERR 1>&2\nexit /b 4"
+  });
+  assert.equal(cmdFail.isError, true);
+  const cmdJson = JSON.parse(cmdFail.text);
+  assert.equal(cmdJson.exitCode, 4);
+  assert.match(cmdJson.stdout, /CMD_STDOUT/);
+  assert.match(cmdJson.stderr, /CMD_STDERR/);
+
+  // 5. Execute existing script files via run_file alias (.js + .ps1) with args and cwd defaulting to script dir
+  const codeDir = path.join(SANDBOX, "runner-scripts");
+  fs.mkdirSync(codeDir, { recursive: true });
+  const jsFile = path.join(codeDir, "sample.js");
+  fs.writeFileSync(jsFile, "console.log(JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }));\n");
+  const fileRes = await call("run_file", { file_path: jsFile, args: ["one", "two words"] });
+  assert.equal(fileRes.ok, true, fileRes.text);
+  const fileJson = JSON.parse(fileRes.text);
+  assert.equal(fileJson.targetType, "file");
+  assert.equal(fileJson.runtime, "node");
+  const inner = JSON.parse(fileJson.stdout.trim());
+  assert.equal(inner.cwd.toLowerCase(), codeDir.toLowerCase());
+  assert.deepEqual(inner.argv, ["one", "two words"]);
+
+  const psFile = path.join(codeDir, "greet.ps1");
+  fs.writeFileSync(psFile, "\uFEFFparam([string]$Who = 'world')\nWrite-Output \"HI:$Who\"\n", "utf8");
+  const psFileRes = await call("run_file", { file_path: psFile, args: '"Kushal Dev"' });
+  assert.equal(psFileRes.ok, true, psFileRes.text);
+  const psFileJson = JSON.parse(psFileRes.text);
+  assert.equal(psFileJson.runtime, "powershell");
+  assert.equal(psFileJson.stdout.trim(), "HI:Kushal Dev");
+
+  const psBadFile = path.join(codeDir, "bad.ps1");
+  fs.writeFileSync(psBadFile, "\uFEFFGet-Item 'C:\\__mcpilot_missing_file_12345__'\n", "utf8");
+  const psBadRes = await call("run_file", { file_path: psBadFile });
+  assert.equal(psBadRes.isError, true);
+  const psBadJson = JSON.parse(psBadRes.text);
+  assert.equal(psBadJson.exitCode, 1);
+  assert.match(psBadJson.stderr, /Cannot find path|ItemNotFound/i);
+
+  // 6. Missing script file returns structured ENOENT
+  const missingRes = await call("run_file", { file_path: path.join(codeDir, "does-not-exist.ps1") });
+  assert.equal(missingRes.isError, true);
+  const missingJson = JSON.parse(missingRes.text);
+  assert.equal(missingJson.spawnError, "ENOENT");
+
+  // 7. Security guards enforce secretReadPolicy, commandPolicy, and ADMIN_MODE_REQUIRED
+  const secretRun = await call("run_file", { file_path: path.join(ROOT, ".mcpilot-token"), runtime: "cmd" });
+  assert.equal(secretRun.isError, true);
+  assert.match(secretRun.text, /Refused:/);
+
+  const policyRun = await call("run_code", { runtime: "powershell", code: "Format-Volume -DriveLetter Z" });
+  assert.equal(policyRun.isError, true);
+  assert.match(policyRun.text, /Refused:/);
+
+  const elevBlocked = await call("run_code", { runtime: "node", code: "console.log(1)", elevated: true });
+  assert.equal(elevBlocked.isError, true);
+  assert.match(elevBlocked.text, /ADMIN_MODE_REQUIRED/);
+});
+
+test("Shortcuts API saves/updates/deletes code, file, tool & multi-step automation presets while blocking secrets & unsafe paths", async () => {
+  const emptyList = await (await fetch(BASE + "/api/shortcuts", { headers: AUTH })).json();
+  assert.equal(emptyList.ok, true);
+  assert.equal(emptyList.shortcuts.length, 0);
+
+  // Save codeblock shortcut
+  const saveCode = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({
+      name: "Echo Node Env",
+      description: "Prints node argv",
+      kind: "code",
+      runtime: "node",
+      code: "console.log('SC_OK:' + process.argv.slice(2).join(','))",
+      args: "one two"
+    })
+  });
+  assert.equal(saveCode.status, 200);
+  const savedJson = await saveCode.json();
+  assert.equal(savedJson.ok, true);
+  assert.equal(savedJson.shortcut.name, "Echo Node Env");
+  const scId = savedJson.shortcut.id;
+
+  // Update same shortcut preserves id
+  const updRes = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({
+      id: scId,
+      name: "Echo Node Env v2",
+      kind: "code",
+      runtime: "node",
+      code: "console.log('SC_V2')"
+    })
+  });
+  const updJson = await updRes.json();
+  assert.equal(updJson.shortcut.id, scId);
+  assert.equal(updJson.shortcuts.length, 1);
+
+  // Execute the saved shortcut payload via run_code
+  const runSaved = await call("run_code", { runtime: updJson.shortcut.runtime, code: updJson.shortcut.code });
+  assert.equal(runSaved.ok, true, runSaved.text);
+  assert.equal(JSON.parse(runSaved.text).stdout.trim(), "SC_V2");
+
+  // Save & execute Multi-Step Automation shortcut (multiple tools + code step via batch_execute)
+  const saveAuto = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({
+      name: "Multi-Step Diagnostics",
+      kind: "automation",
+      stopOnError: true,
+      parallel: false,
+      steps: [
+        { tool: "ping", args: {} },
+        { tool: "uuid_generate", args: {} },
+        { tool: "run_code", args: { runtime: "node", code: "console.log('STEP3_OK')" } }
+      ]
+    })
+  });
+  assert.equal(saveAuto.status, 200);
+  const autoSaved = await saveAuto.json();
+  assert.equal(autoSaved.shortcut.kind, "automation");
+  assert.equal(autoSaved.shortcut.steps.length, 3);
+
+  const runAuto = await call("batch_execute", {
+    calls: autoSaved.shortcut.steps,
+    stop_on_error: autoSaved.shortcut.stopOnError,
+    parallel: autoSaved.shortcut.parallel
+  });
+  assert.equal(runAuto.ok, true, runAuto.text);
+  const batchRes = JSON.parse(runAuto.text);
+  assert.equal(batchRes.batchSummary.succeeded, 3);
+  assert.equal(batchRes.batchSummary.failed, 0);
+  assert.equal(JSON.parse(batchRes.results[2].output).stdout.trim(), "STEP3_OK");
+
+  // Save tool shortcut
+  const saveTool = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({ name: "Ping Check", kind: "tool", tool: "ping", toolArgs: {} })
+  });
+  assert.equal(saveTool.status, 200);
+
+  // Refuse saving password inside toolArgs or automation step args
+  const passReject = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({ name: "Bad Secret", kind: "tool", tool: "toggle_admin_mode", toolArgs: { enable: true, password: "leak" } })
+  });
+  assert.equal(passReject.status, 403);
+  assert.match((await passReject.json()).error, /passwords, tokens, and secrets/i);
+
+  const autoPassReject = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({ name: "Bad Auto Secret", kind: "automation", steps: [{ tool: "toggle_admin_mode", args: { enable: true, password: "leak" } }] })
+  });
+  assert.equal(autoPassReject.status, 403);
+
+  // Refuse protected secret file shortcut (direct and inside automation step)
+  const secFileReject = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({ name: "Bad File", kind: "file", runtime: "cmd", filePath: path.join(ROOT, ".mcpilot-token") })
+  });
+  assert.equal(secFileReject.status, 403);
+  assert.match((await secFileReject.json()).error, /Refused:/);
+
+  const autoBadCmd = await fetch(BASE + "/api/shortcuts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...AUTH },
+    body: JSON.stringify({ name: "Bad Auto Cmd", kind: "automation", steps: [{ tool: "powershell_run", args: { command: "Format-Volume -DriveLetter Z" } }] })
+  });
+  assert.equal(autoBadCmd.status, 403);
+
+  // Host path expansion test (~ without leaking secrets)
+  const relScriptName = "mcpilot-tilde-test-" + Date.now() + ".js";
+  const homeScript = path.join(os.homedir(), relScriptName);
+  fs.writeFileSync(homeScript, "console.log('HOME_OK');\n");
+  try {
+    const tildeRun = await call("run_file", { file_path: "~/" + relScriptName });
+    assert.equal(tildeRun.ok, true, tildeRun.text);
+    assert.equal(JSON.parse(tildeRun.text).stdout.trim(), "HOME_OK");
+  } finally {
+    try { fs.unlinkSync(homeScript); } catch {}
+  }
+
+  // Delete shortcut
+  const delRes = await fetch(BASE + "/api/shortcuts/" + encodeURIComponent(scId), { method: "DELETE", headers: AUTH });
+  assert.equal(delRes.status, 200);
+  assert.equal((await delRes.json()).shortcuts.length, 2);
 });

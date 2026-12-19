@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * MCPilot v4.0.0 (Runtime Build 4.4.0) — Windows MCP Server & Control Room
+ * MCPilot v4.0.0 (Runtime Build 4.4.0) — Cross-Platform MCP Server & Control Room
+ * Authored and maintained by Kushal (Copyright (c) 2026 Kushal). MIT License.
  * Modular architecture under src/:
  *   catalog.cjs, security.cjs, health.cjs, peer.cjs, web.cjs, http.cjs, tools/{files,system,utils,index}.cjs
  */
@@ -18,6 +19,7 @@ const { createSecurity } = require("./src/security.cjs");
 const { createHealthService } = require("./src/health.cjs");
 const { createPeerService } = require("./src/peer.cjs");
 const { createToolRegistry } = require("./src/tools/index.cjs");
+const { createShortcutsService } = require("./src/shortcuts.cjs");
 const { createHttpServerApp } = require("./src/http.cjs");
 
 const VERSION = "4.0.0";
@@ -63,8 +65,17 @@ const peer = createPeerService({
   safeEqual: shared.safeEqual,
   hashFile: shared.hashFile,
   replaceFileAtomically: shared.replaceFileAtomically,
+  expandHostPath: rt.expandHostPath,
+  getKnownFolders: rt.getKnownFolders,
   ok: shared.ok,
   err: shared.err
+});
+
+const shortcuts = createShortcutsService({
+  shortcutsFile: process.env.MCPILOT_SHORTCUTS_FILE || path.join(__dirname, ".mcpilot-shortcuts.json"),
+  rt,
+  catalog,
+  replaceFileAtomically: shared.replaceFileAtomically
 });
 
 const registry = createToolRegistry({
@@ -89,7 +100,7 @@ async function handleRpc(method, params, id) {
         protocolVersion: params?.protocolVersion || "2024-11-05",
         capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} },
         serverInfo: { name: "mcpilot", version: VERSION },
-        instructions: "MCPilot Windows MCP server (103 tools across Terminal, Files, Desktop, System, Web, Admin, and Utilities). Canonical tool names use category prefixes: use `terminal_powershell` (not legacy `terminal_powershell_run`), `terminal_execute_command`, `terminal_cmd`, `file_read_files`, `file_write_file`, `file_edit_block`, `toggle_admin_mode`. If tools are deferred in your client, run tool_search before invoking a tool by name, or connect with `/mcp?profile=core` or `/mcp?profile=dev` for a smaller un-deferred toolset."
+        instructions: "MCPilot Windows MCP server (104 tools across Terminal, Files, Desktop, System, Web, Admin, and Utilities). Canonical tool names use category prefixes: use `terminal_powershell` (not legacy `terminal_powershell_run`), `terminal_execute_command`, `terminal_cmd`, `terminal_run_code` (runs codeblocks or script files with structured stdout/stderr/exitCode), `file_read_files`, `file_write_file`, `file_edit_block`, `toggle_admin_mode`. If tools are deferred in your client, run tool_search before invoking a tool by name, or connect with `/mcp?profile=core` or `/mcp?profile=dev` for a smaller un-deferred toolset."
       }
     };
   }
@@ -185,6 +196,7 @@ const httpApp = createHttpServerApp({
   sec,
   health,
   peer,
+  shortcuts,
   tools,
   setActiveHttpPort: registry.setActiveHttpPort,
   handleRpc,

@@ -13,6 +13,12 @@ const TOOL_ALIASES = Object.assign(Object.create(null), {
   run_shell: "execute_command",
   run_command: "execute_command",
   bash: "execute_command",
+  terminal_run_code: "run_code",
+  run_codeblock: "run_code",
+  run_file: "run_code",
+  terminal_run_file: "run_code",
+  execute_file: "run_code",
+  exec_file: "run_code",
   shell_execute: "launch_process",
   terminal_shell_execute: "launch_process",
   desktop_launch_process: "launch_process",
@@ -60,7 +66,7 @@ const TOOL_ALIASES = Object.assign(Object.create(null), {
 });
 
 const PRIVILEGED_TOOLS = new Set([
-  "execute_command", "powershell_run", "cmd_run", "start_process", "interact_with_process",
+  "execute_command", "powershell_run", "cmd_run", "run_code", "start_process", "interact_with_process",
   "kill_process", "kill_port", "force_terminate", "launch_process", "shell_execute",
   "registry_set", "registry_delete", "service_start", "service_stop", "env_set",
   "scheduled_task_create", "app_control", "http_request", "web_screenshot", "capture_web_screenshot"
@@ -188,7 +194,7 @@ const toolDefs = [
   { name: "get_file_hash", desc: "[📁 FILE SYSTEM] Calculate SHA-256 or MD5 checksum of any file via streaming with zero memory overhead", schema: { path: { type: "string" }, algorithm: { type: "string", description: "Hash algorithm: 'sha256' (default) or 'md5'" } }, required: ["path"], ro: true },
   { name: "read_file_binary_chunk", desc: "[📁 FILE SYSTEM] Read binary file safely in small Base64 chunks (1MB-4MB) with SHA-256 hash and EOF detection", schema: { path: { type: "string" }, offset: { type: "number", description: "Byte offset to start reading (default: 0)" }, chunk_size: { type: "number", description: "Bytes to read (default: 1048576, max: 4194304)" } }, required: ["path"], ro: true },
   { name: "write_file_binary_chunk", desc: "[📁 FILE SYSTEM] Write/append binary Base64 chunk to file at exact byte offset with SHA-256 validation", schema: { path: { type: "string" }, base64_data: { type: "string" }, offset: { type: "number" }, mode: { type: "string", description: "'write', 'append', or 'patch'" } }, required: ["path", "base64_data"], ro: false },
-  { name: "transfer_file_tunnel", desc: "[📁 FILE SYSTEM] Direct machine-to-machine streaming file transfer between networked PCs (PC1 & PC2) over Cloudflare tunnels with automatic 40MB chunking and SHA-256 integrity check", schema: { action: { type: "string", enum: ["pull", "push"], description: "'pull' to download from remote to local; 'push' to upload from local to remote" }, remote_url: { type: "string", description: "Base URL of remote MCPilot server (e.g. 'https://pc2.kushalneedsmcp.online')" }, remote_path: { type: "string", description: "Absolute path on the remote machine" }, local_path: { type: "string", description: "Absolute path on the local machine" }, remote_token: { type: "string", description: "Bearer key for the remote server; never put it in a URL or log" }, overwrite: { type: "boolean", description: "Allow replacing an existing destination; false by default" }, chunk_size_mb: { type: "number", description: "Chunk size in MB for uploads >50MB (default: 40)" } }, required: ["action", "remote_url", "remote_path", "local_path"], ro: false },
+  { name: "transfer_file_tunnel", desc: "[📁 FILE SYSTEM] Direct machine-to-machine streaming file transfer between networked PCs (PC1 & PC2) over Cloudflare tunnels with automatic 40MB chunking and SHA-256 integrity check", schema: { action: { type: "string", enum: ["pull", "push"], description: "'pull' to download from remote to local; 'push' to upload from local to remote" }, remote_url: { type: "string", description: "Base URL of remote MCPilot server (optional when PC2 is paired; defaults to saved PC2 profile or 'pc2')" }, remote_path: { type: "string", description: "File or folder path on the remote machine (supports @desktop, @downloads, ~/Desktop)" }, local_path: { type: "string", description: "File or folder path on this local machine (supports @desktop, @downloads, ~/Desktop)" }, remote_token: { type: "string", description: "Bearer key for the remote server (optional when targeting paired PC2; auto-read securely from peer config)" }, overwrite: { type: "boolean", description: "Allow replacing an existing destination; false by default" }, chunk_size_mb: { type: "number", description: "Chunk size in MB for uploads >50MB (default: 40)" } }, required: ["action", "remote_path", "local_path"], ro: false },
   { name: "fast_compress", desc: "[📁 FILE SYSTEM] High-speed native directory or file compression using Windows native tar.exe (.zip or .tar.gz) — 10x faster than PowerShell Compress-Archive", schema: { source: { type: "string", description: "File or directory to compress" }, destination: { type: "string", description: "Path to output archive file (.zip or .tar.gz)" }, timeout_ms: { type: "number" } }, required: ["source", "destination"], ro: false },
   { name: "fast_extract", desc: "[📁 FILE SYSTEM] High-speed native archive extraction using Windows native tar.exe (.zip or .tar.gz)", schema: { source: { type: "string", description: "Path to archive to extract" }, destination: { type: "string", description: "Destination directory" }, timeout_ms: { type: "number" } }, required: ["source", "destination"], ro: false },
   {
@@ -203,6 +209,22 @@ const toolDefs = [
   { name: "execute_command", mcpName: "terminal_execute_command", desc: "[⚡ TERMINAL] Smart shell command runner: defaults to Windows PowerShell 5.1 and auto-switches to cmd.exe for cmd syntax (&&, %VAR%) or shell:'cmd'. UTF-8 output + exit code. Long commands move to a background session after soft_timeout_ms (55s).", schema: { command: { type: "string", description: "Command or multi-line script" }, cwd: { type: "string", description: "Working directory" }, shell: { type: "string", enum: ["auto", "powershell", "cmd"], description: "Default auto" }, soft_timeout_ms: { type: "number", description: "Wait this long before returning a PID (default 55000)" }, timeout_ms: { type: "number", description: "Hard kill limit in ms (default 600000)" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
   { name: "powershell_run", mcpName: "terminal_powershell", desc: "[⚡ TERMINAL] Explicitly run a Windows PowerShell 5.1 script (canonical replacement for powershell_run / terminal_powershell_run; multi-line safe, UTF-8 in and out). After soft_timeout_ms returns a PID to poll via read_process_output.", schema: { command: { type: "string" }, cwd: { type: "string" }, soft_timeout_ms: { type: "number" }, timeout_ms: { type: "number" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
   { name: "cmd_run", mcpName: "terminal_cmd", desc: "[⚡ TERMINAL] Explicitly run commands or batch snippets in Windows Command Prompt (cmd.exe /d /c; aliases cmd_run / run_cmd) with UTF-8 output and exit code.", schema: { command: { type: "string" }, cwd: { type: "string" }, soft_timeout_ms: { type: "number" }, timeout_ms: { type: "number" } }, required: ["command"], ro: false },
+  {
+    name: "run_code",
+    mcpName: "terminal_run_code",
+    desc: "[⚡ TERMINAL] Run a multi-line codeblock OR an existing script file (.ps1, .py, .js, .mjs, .cjs, .bat, .cmd, .sh) directly on this machine with structured JSON output containing exact OS exitCode, unmangled stdout, stderr, runtime, executable, durationMs, and real system/interpreter errors. Aliases: run_file, terminal_run_file, execute_file.",
+    schema: {
+      code: { type: "string", description: "Multi-line codeblock to execute (provide code OR file_path)" },
+      file_path: { type: "string", description: "Full path to an existing script file on this host (provide file_path OR code)" },
+      runtime: { type: "string", enum: ["auto", "powershell", "python", "node", "cmd", "bash"], default: "auto", description: "Runtime interpreter (auto detects from extension or code syntax)" },
+      args: { type: "string", description: "Optional CLI arguments passed to the script or codeblock" },
+      cwd: { type: "string", description: "Working directory (defaults to the script folder for files, or server cwd)" },
+      timeout_ms: { type: "number", default: 60000, description: "Hard execution timeout in ms (1000–600000, default 60000)" },
+      elevated: { type: "boolean", default: false, description: "Run with Administrator privileges via Admin Mode / Watchdog Broker" }
+    },
+    required: [],
+    ro: false
+  },
   { name: "start_process", desc: "[⚡ TERMINAL] Start a command in the background; returns its PID and the first output (waits until it exits, goes quiet for 0.4s, or timeout_ms up to 30s). Poll with read_process_output, send input with interact_with_process, stop with force_terminate. Finished sessions stay readable for 15 minutes.", schema: { command: { type: "string" }, cwd: { type: "string" }, shell: { type: "string", enum: ["auto", "powershell", "cmd"] }, timeout_ms: { type: "number" }, max_runtime_ms: { type: "number" }, elevated: { type: "boolean" } }, required: ["command"], ro: false },
   { name: "read_process_output", desc: "[⚡ TERMINAL] Return the NEW output of a session since the last read plus its status (running, or finished with exit code). Waits up to timeout_ms (default 5000, max 30000) only when nothing is pending. full:true re-reads the buffered history.", schema: { pid: { type: "number" }, timeout_ms: { type: "number" }, full: { type: "boolean" } }, required: ["pid"], ro: true },
   { name: "interact_with_process", desc: "[⚡ TERMINAL] Send stdin input to process", schema: { pid: { type: "number" }, input: { type: "string" }, timeout_ms: { type: "number" } }, required: ["pid", "input"], ro: false },
@@ -416,6 +438,8 @@ function deriveMcpName(tool) {
 function resolveToolName(name) {
   const clean = String(name || "").toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
   if (hasOwn(TOOL_ALIASES, clean)) return TOOL_ALIASES[clean];
+  const exact = toolDefs.find(t => t.name === clean || t.mcpName === clean);
+  if (exact) return exact.name;
   const unnamespaced = clean.replace(/^(admin|web|file|terminal|desktop|system|utils)_/, "");
   return hasOwn(TOOL_ALIASES, unnamespaced) ? TOOL_ALIASES[unnamespaced] : unnamespaced;
 }

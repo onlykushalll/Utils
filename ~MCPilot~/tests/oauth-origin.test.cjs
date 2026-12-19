@@ -195,3 +195,118 @@ test("replays the same redirect for a duplicate consent POST without minting a s
   assert.equal(userinfo.status, 200);
   assert.equal((await userinfo.json()).sub, client.client_id);
 });
+
+test("supports AJAX JSON consent flow (preserving pending request on bad key), HTTP Basic auth, public PKCE, loopback ports, and OIDC wrapper scopes", async t => {
+  const { base } = await createHarness(t);
+
+  // 1. Confidential client using client_secret_basic + loopback ephemeral port + wrapper scopes
+  const basicReg = await (await fetch(base + "/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Google",
+      token_endpoint_auth_method: "client_secret_basic",
+      redirect_uris: ["http://127.0.0.1/callback"]
+    })
+  })).json();
+  assert.equal(basicReg.token_endpoint_auth_method, "client_secret_basic");
+
+  const ver1 = crypto.randomBytes(32).toString("base64url");
+  const ch1 = crypto.createHash("sha256").update(ver1).digest("base64url");
+  const ephemeralRedirect = "http://127.0.0.1:54321/callback";
+  const authRes = await fetch(base + "/authorize?" + new URLSearchParams({
+    client_id: basicReg.client_id,
+    redirect_uri: ephemeralRedirect,
+    state: "st-basic",
+    code_challenge: ch1,
+    code_challenge_method: "S256",
+    response_type: "code",
+    scope: "read openid offline_access"
+  }));
+  assert.equal(authRes.status, 200);
+  assert.equal(authRes.headers.get("referrer-policy"), "same-origin");
+  const authHtml = await authRes.text();
+  const requestId = authHtml.match(/name="request_id" value="([A-Za-z0-9_-]+)"/)[1];
+
+  // Wrong key returns inline JSON 401 without deleting pending request
+  const badKeyRes = await fetch(base + "/authorize/decision", {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "application/x-www-form-urlencoded", "X-MCPilot-OAuth": "json" },
+    body: new URLSearchParams({ request_id: requestId, oauth_access_key: "wrong-key", consent: "yes" })
+  });
+  assert.equal(badKeyRes.status, 401);
+  const badKeyJson = await badKeyRes.json();
+  assert.equal(badKeyJson.ok, false);
+
+  // Retry with the valid key on the same request_id returns JSON redirect_to (for top-level JS navigation)
+  const goodKeyRes = await fetch(base + "/authorize/decision", {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "application/x-www-form-urlencoded", "X-MCPilot-OAuth": "json" },
+    body: new URLSearchParams({ request_id: requestId, oauth_access_key: AUTH_TOKEN, consent: "yes" })
+  });
+  assert.equal(goodKeyRes.status, 200);
+  const goodKeyJson = await goodKeyRes.json();
+  assert.equal(goodKeyJson.ok, true);
+  const code1 = new URL(goodKeyJson.redirect_to).searchParams.get("code");
+
+  // Exchange using Authorization: Basic (client_secret_basic)
+  const basicCreds = Buffer.from(encodeURIComponent(basicReg.client_id) + ":" + encodeURIComponent(basicReg.client_secret)).toString("base64");
+  const tok1 = await (await fetch(base + "/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: "Basic " + basicCreds },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      redirect_uri: ephemeralRedirect,
+      code: code1,
+      code_verifier: ver1
+    })
+  })).json();
+  assert.ok(tok1.access_token);
+  assert.equal(tok1.scope, "read");
+
+  // 2. Public PKCE client (token_endpoint_auth_method: "none")
+  const pubReg = await (await fetch(base + "/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "NativeCLI",
+      token_endpoint_auth_method: "none",
+      redirect_uris: ["http://localhost:41234/cb"]
+    })
+  })).json();
+  assert.equal(pubReg.client_secret, undefined);
+  assert.equal(pubReg.token_endpoint_auth_method, "none");
+
+  const ver2 = crypto.randomBytes(32).toString("base64url");
+  const ch2 = crypto.createHash("sha256").update(ver2).digest("base64url");
+  const authHtml2 = await (await fetch(base + "/authorize?" + new URLSearchParams({
+    client_id: pubReg.client_id,
+    redirect_uri: "http://localhost:41234/cb",
+    state: "st-pub",
+    code_challenge: ch2,
+    code_challenge_method: "S256",
+    response_type: "code"
+  }))).text();
+  const reqId2 = authHtml2.match(/name="request_id" value="([A-Za-z0-9_-]+)"/)[1];
+  const dec2 = await (await fetch(base + "/authorize/decision", {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "application/x-www-form-urlencoded", "X-MCPilot-OAuth": "json" },
+    body: new URLSearchParams({ request_id: reqId2, oauth_access_key: AUTH_TOKEN, consent: "yes" })
+  })).json();
+  const code2 = new URL(dec2.redirect_to).searchParams.get("code");
+
+  const tok2Res = await fetch(base + "/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: pubReg.client_id,
+      redirect_uri: "http://localhost:41234/cb",
+      code: code2,
+      code_verifier: ver2
+    })
+  });
+  assert.equal(tok2Res.status, 200);
+  const tok2 = await tok2Res.json();
+  assert.ok(tok2.access_token);
+});

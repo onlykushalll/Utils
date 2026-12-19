@@ -31,16 +31,20 @@ function createUtilTools({ rt, catalog, getTools, ok, err }) {
     },
 
     base64_control: async a => {
-      const action = a.action || "encode";
-      if (action === "encode") return ok(Buffer.from(a.text).toString("base64"));
+      if (typeof a.text !== "string") return err("Missing required 'text' string parameter.");
+      const action = String(a.action || "encode").trim().toLowerCase();
+      if (action === "encode") return ok(Buffer.from(a.text, "utf8").toString("base64"));
       if (action === "decode") {
         try { return ok(Buffer.from(a.text, "base64").toString("utf-8")); } catch (e) { return err(e.message); }
       }
-      return err(`Unknown action: ${action}`);
+      return err(`Unknown action: ${action}. Use: encode, decode`);
     },
 
     json_format: async a => {
-      try { return ok(JSON.stringify(JSON.parse(a.text), null, 2)); } catch (e) { return err("Invalid JSON: " + e.message); }
+      try {
+        if (typeof a.text !== "string" || !a.text.trim()) return err("Missing required 'text' JSON string parameter.");
+        return ok(JSON.stringify(JSON.parse(a.text.replace(/^\uFEFF/, "")), null, 2));
+      } catch (e) { return err("Invalid JSON: " + e.message); }
     },
 
     uuid_generate: async () => ok(crypto.randomUUID()),
@@ -94,22 +98,43 @@ function createUtilTools({ rt, catalog, getTools, ok, err }) {
         const limit = Number(rt.getPolicy().maxBatchCalls) || 500;
         const maxBatchCalls = Math.min(calls.length, limit);
         const tools = getTools();
-        const runOne = async (item, i) => {
+        const SAFE_CHAIN_FIELD_RE = /^(title|message|text|body|content|description|query|pattern|old_string|new_string|clipboard_text|url)$/i;
+        const stepOutputs = [];
+        const resolveChainValue = (val) => {
+          if (typeof val !== "string" || !val.includes("{{")) return val;
+          return val.replace(/\{\{(prev|step(\d+))\}\}/gi, (full, kind, numStr) => {
+            let target = null;
+            if (kind.toLowerCase() === "prev") {
+              target = stepOutputs.length ? stepOutputs[stepOutputs.length - 1] : null;
+            } else {
+              const idx = Number(numStr) - 1;
+              if (idx >= 0 && idx < stepOutputs.length) target = stepOutputs[idx];
+            }
+            if (target == null) return full;
+            return String(target).trim().slice(0, 16384);
+          });
+        };
+        const runOne = async (item, i, allowChain) => {
           if (!item || typeof item.tool !== "string" || !item.tool) return { step: i + 1, error: "Missing tool name in call", isError: true, ok: false };
           const rawTool = item.tool;
+          const stepLabel = typeof item.label === "string" && item.label.trim() ? item.label.trim().slice(0, 120) : undefined;
           const resolved = catalog.resolveToolName(rawTool);
-          if (!catalog.findToolDefinition(rawTool)) return { step: i + 1, tool: rawTool, error: `Unknown tool: ${rawTool}`, isError: true, ok: false };
+          if (!catalog.findToolDefinition(rawTool)) return { step: i + 1, ...(stepLabel ? { label: stepLabel } : {}), tool: rawTool, error: `Unknown tool: ${rawTool}`, isError: true, ok: false };
           const h = rt.pickTool(tools, resolved, rawTool);
-          if (!h) return { step: i + 1, tool: rawTool, error: `Unknown tool: ${rawTool}`, isError: true, ok: false };
-          if (resolved === "batch_execute") return { step: i + 1, tool: rawTool, error: "Nested batch execution is prohibited", isError: true, ok: false };
+          if (!h) return { step: i + 1, ...(stepLabel ? { label: stepLabel } : {}), tool: rawTool, error: `Unknown tool: ${rawTool}`, isError: true, ok: false };
+          if (resolved === "batch_execute") return { step: i + 1, ...(stepLabel ? { label: stepLabel } : {}), tool: rawTool, error: "Nested batch execution is prohibited", isError: true, ok: false };
           const tStart = Date.now();
           try {
-            const args = item.args && typeof item.args === "object" && !Array.isArray(item.args) ? item.args : {};
+            const rawArgs = item.args && typeof item.args === "object" && !Array.isArray(item.args) ? item.args : {};
+            const args = {};
+            for (const [k, v] of Object.entries(rawArgs)) {
+              args[k] = allowChain && SAFE_CHAIN_FIELD_RE.test(k) ? resolveChainValue(v) : v;
+            }
             const res = await h(args);
             const outText = res.content && res.content[0] ? res.content[0].text : "";
-            return { step: i + 1, tool: rawTool, ok: !res.isError, isError: !!res.isError, durationMs: Date.now() - tStart, output: outText };
+            return { step: i + 1, ...(stepLabel ? { label: stepLabel } : {}), tool: rawTool, ok: !res.isError, isError: !!res.isError, durationMs: Date.now() - tStart, output: outText };
           } catch (e) {
-            return { step: i + 1, tool: rawTool, ok: false, isError: true, durationMs: Date.now() - tStart, error: e.message };
+            return { step: i + 1, ...(stepLabel ? { label: stepLabel } : {}), tool: rawTool, ok: false, isError: true, durationMs: Date.now() - tStart, error: e.message };
           }
         };
 
@@ -122,14 +147,15 @@ function createUtilTools({ rt, catalog, getTools, ok, err }) {
           await Promise.all(Array.from({ length: Math.min(conc, maxBatchCalls) }, async () => {
             while (cursor < maxBatchCalls) {
               const idx = cursor++;
-              results[idx] = await runOne(calls[idx], idx);
+              results[idx] = await runOne(calls[idx], idx, false);
               if (results[idx].isError) anyError = true;
             }
           }));
         } else {
           for (let i = 0; i < maxBatchCalls; i++) {
-            const r = await runOne(calls[i], i);
+            const r = await runOne(calls[i], i, true);
             results.push(r);
+            stepOutputs[i] = r.isError ? null : (r.output || "");
             if (r.isError) { anyError = true; if (stopOnError) break; }
           }
         }

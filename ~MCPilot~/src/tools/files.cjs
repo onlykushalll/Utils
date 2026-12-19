@@ -29,6 +29,12 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     return null;
   }
 
+  function resolveToolPath(p) {
+    const s = String(p || "").trim();
+    if (!s) return "";
+    return rt.resolveHostPath ? rt.resolveHostPath(s) : path.resolve(rt.expandHostPath ? rt.expandHostPath(s) : s);
+  }
+
   const fileTools = {
     read_files: async a => {
       try {
@@ -46,7 +52,8 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
         const paths = (Array.isArray(raw) ? raw : [raw]).map(p => typeof p === "string" ? p.trim().replace(/^["']|["']$/g, "") : String(p)).filter(Boolean);
         if (paths.length === 0) return err("No path or paths provided. Pass { paths: [...] } or { path: '...' }.");
         const maxRead = a.unlimited ? 2097152 : Math.min(Number(a.max_bytes) || 60000, 2097152);
-        const results = await Promise.all(paths.map(async p => {
+        const results = await Promise.all(paths.map(async rawPath => {
+          const p = resolveToolPath(rawPath) || rawPath;
           try {
             const r = rt.readFileCapped(p, { maxBytes: maxRead, offset: Number(a.offset) || 0 });
             if (!r.ok) return { path: p, ok: false, error: r.error };
@@ -65,8 +72,9 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
 
     read_file_lines: async a => {
       try {
-        const filePath = a.path || a.file_path || a.file;
-        if (!filePath) return err("Missing 'path' parameter.");
+        const rawPath = a.path || a.file_path || a.file;
+        if (!rawPath) return err("Missing 'path' parameter.");
+        const filePath = resolveToolPath(rawPath);
         const secWhy = rt.secretReadPolicy("read", filePath);
         if (secWhy) return err(secWhy);
         if (!fs.existsSync(filePath)) return err(`File not found: ${filePath}`);
@@ -96,13 +104,14 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
 
     write_file: async a => {
       try {
-        const targetPath = a.path || a.file_path || a.file;
-        if (!targetPath) return err("Missing 'path' parameter.");
+        const rawPath = a.path || a.file_path || a.file;
+        if (!rawPath) return err("Missing 'path' parameter.");
         if (typeof a.content !== "string") return err("Missing 'content' parameter (string).");
+        const targetPath = resolveToolPath(rawPath);
         const blocked = rt.pathPolicy("overwrite", targetPath);
         if (blocked) return err(blocked);
         return await rt.withLock("file:" + rt.normPath(targetPath), async () => {
-          fs.mkdirSync(path.dirname(path.resolve(targetPath)), { recursive: true });
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
           let undoId = null;
           if (a.mode === "append") fs.appendFileSync(targetPath, a.content);
           else { undoId = rt.snapshot(targetPath, "write_file"); fs.writeFileSync(targetPath, a.content); }
@@ -113,8 +122,9 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
 
     replace_file_content: async a => {
       try {
-        const filePath = a.path || a.file_path;
-        if (!filePath || typeof a.target !== "string" || typeof a.replacement !== "string") return err("path, target, and replacement are required.");
+        const rawPath = a.path || a.file_path;
+        if (!rawPath || typeof a.target !== "string" || typeof a.replacement !== "string") return err("path, target, and replacement are required.");
+        const filePath = resolveToolPath(rawPath);
         if (!fs.existsSync(filePath)) return err(`File not found: ${filePath}`);
         const why = rt.pathPolicy("edit", filePath);
         if (why) return err(why);
@@ -129,14 +139,20 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     create_directory: async a => {
       try {
         if (!a.path) return err("path is required.");
-        fs.mkdirSync(a.path, { recursive: true });
-        return ok(`Created ${a.path}`);
+        const dirPath = resolveToolPath(a.path);
+        const blocked = rt.pathPolicy("mkdir", dirPath);
+        if (blocked && !fs.existsSync(dirPath)) return err(blocked);
+        fs.mkdirSync(dirPath, { recursive: true });
+        return ok(`Created ${dirPath}`);
       } catch (e) { return err(e.message); }
     },
 
     list_directory: async a => {
       try {
         if (!a.path) return err("path is required.");
+        const targetDir = resolveToolPath(a.path);
+        const secWhy = rt.secretReadPolicy("list", targetDir);
+        if (secWhy) return err(secWhy);
         const entries = [], d = a.depth || 1;
         const cap = a.unlimited ? Number.MAX_SAFE_INTEGER : Math.max(1, Number(a.max_entries) || Number(rt.getPolicy().maxDirEntries) || 2000);
         function scan(dir, pfx, dl) {
@@ -152,14 +168,16 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
             } catch {}
           }
         }
-        scan(a.path, "", d - 1);
+        scan(targetDir, "", d - 1);
         return ok(entries.join("\n"));
       } catch (e) { return err(e.message); }
     },
 
     tree_view: async a => {
       try {
-        const targetDir = a.path || process.cwd();
+        const targetDir = a.path ? resolveToolPath(a.path) : process.cwd();
+        const secWhy = rt.secretReadPolicy("list", targetDir);
+        if (secWhy) return err(secWhy);
         const maxDepth = a.max_depth || 3;
         const cap = a.unlimited ? Number.MAX_SAFE_INTEGER : Math.max(10, Number(a.max_entries) || 3000);
         const output = [`Directory tree for ${targetDir}:`];
@@ -189,13 +207,16 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     move_file: async a => {
       try {
         if (!a.source || !a.destination) return err("source and destination are required.");
-        const why = rt.pathPolicy("move", a.source) || rt.pathPolicy("overwrite", a.destination);
+        const source = resolveToolPath(a.source), destination = resolveToolPath(a.destination);
+        const secWhy = rt.secretReadPolicy("move", source);
+        if (secWhy) return err(secWhy);
+        const why = rt.pathPolicy("move", source) || rt.pathPolicy("overwrite", destination);
         if (why) return err(why);
-        return await rt.withPathLocks([a.source, a.destination], async () => {
-          fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true });
-          if (fs.existsSync(a.destination)) rt.snapshot(a.destination, "move_file overwrite");
-          fs.renameSync(a.source, a.destination);
-          return ok(`Moved ${a.source} → ${a.destination}`);
+        return await rt.withPathLocks([source, destination], async () => {
+          fs.mkdirSync(path.dirname(destination), { recursive: true });
+          if (fs.existsSync(destination)) rt.snapshot(destination, "move_file overwrite");
+          fs.renameSync(source, destination);
+          return ok(`Moved ${source} → ${destination}`);
         });
       } catch (e) { return err(e.message); }
     },
@@ -203,14 +224,15 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     copy_file: async a => {
       try {
         if (!a.source || !a.destination) return err("source and destination are required.");
-        const secWhy = rt.secretReadPolicy("copy", a.source);
+        const source = resolveToolPath(a.source), destination = resolveToolPath(a.destination);
+        const secWhy = rt.secretReadPolicy("copy", source);
         if (secWhy) return err(secWhy);
-        const why = rt.pathPolicy("overwrite", a.destination);
+        const why = rt.pathPolicy("overwrite", destination);
         if (why) return err(why);
-        return await rt.withPathLocks([a.source, a.destination], async () => {
-          fs.mkdirSync(path.dirname(path.resolve(a.destination)), { recursive: true });
-          const undoId = fs.existsSync(a.destination) ? rt.snapshot(a.destination, "copy_file overwrite") : null;
-          fs.copyFileSync(a.source, a.destination);
+        return await rt.withPathLocks([source, destination], async () => {
+          fs.mkdirSync(path.dirname(destination), { recursive: true });
+          const undoId = fs.existsSync(destination) ? rt.snapshot(destination, "copy_file overwrite") : null;
+          fs.copyFileSync(source, destination);
           return ok(`Copied` + (undoId ? ` [undo snapshot ${undoId}]` : ""));
         });
       } catch (e) { return err(e.message); }
@@ -219,13 +241,14 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     delete_file: async a => {
       try {
         if (!a.path) return err("path is required.");
-        const why = rt.pathPolicy("delete", a.path);
+        const target = resolveToolPath(a.path);
+        const why = rt.pathPolicy("delete", target);
         if (why) return err(why);
-        return await rt.withLock("file:" + rt.normPath(a.path), async () => {
+        return await rt.withLock("file:" + rt.normPath(target), async () => {
           let undoId = null;
-          try { if (fs.statSync(a.path).isFile()) undoId = rt.snapshot(a.path, "delete_file"); } catch {}
-          if (a.recursive) fs.rmSync(a.path, { recursive: true });
-          else fs.unlinkSync(a.path);
+          try { if (fs.statSync(target).isFile()) undoId = rt.snapshot(target, "delete_file"); } catch {}
+          if (a.recursive) fs.rmSync(target, { recursive: true });
+          else fs.unlinkSync(target);
           return ok(`Deleted` + (undoId ? ` [undo snapshot ${undoId}]` : ""));
         });
       } catch (e) { return err(e.message); }
@@ -234,17 +257,21 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     get_file_info: async a => {
       try {
         if (!a.path) return err("path is required.");
-        const s = fs.statSync(a.path);
-        return ok(`size: ${s.size}\nisDirectory: ${s.isDirectory()}\nisFile: ${s.isFile()}\ncreated: ${s.birthtime.toISOString()}\nmodified: ${s.mtime.toISOString()}\npermissions: ${(s.mode & 0o777).toString(8)}`);
+        const target = resolveToolPath(a.path);
+        const secWhy = rt.secretReadPolicy("stat", target);
+        if (secWhy) return err(secWhy);
+        const s = fs.statSync(target);
+        return ok(`path: ${target}\nsize: ${s.size}\nisDirectory: ${s.isDirectory()}\nisFile: ${s.isFile()}\ncreated: ${s.birthtime.toISOString()}\nmodified: ${s.mtime.toISOString()}\npermissions: ${(s.mode & 0o777).toString(8)}`);
       } catch (e) { return err(e.message); }
     },
 
     edit_block: async a => {
       try {
-        const f = a.file_path || a.path;
+        const rawPath = a.file_path || a.path;
         const oldStr = a.old_string !== undefined ? a.old_string : a.oldText;
         const newStr = a.new_string !== undefined ? a.new_string : a.newText;
-        if (!f || typeof oldStr !== "string" || typeof newStr !== "string") return err("file_path, old_string and new_string are required.");
+        if (!rawPath || typeof oldStr !== "string" || typeof newStr !== "string") return err("file_path, old_string and new_string are required.");
+        const f = resolveToolPath(rawPath);
         const why = rt.pathPolicy("edit", f);
         if (why) return err(why);
         return await rt.withLock("file:" + rt.normPath(f), async () => {
@@ -256,9 +283,11 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
 
     search_files: async a => {
       try {
-        const root = path.resolve(a.path || "");
+        const root = resolveToolPath(a.path || "");
         const pattern = String(a.pattern || "");
         if (!a.path || !pattern) return err("path and pattern are required.");
+        const secWhy = rt.secretReadPolicy("search", root);
+        if (secWhy) return err(secWhy);
         if (pattern.length > 256 || /\([^()]*[+*{|][^()]*\)[+*{]/.test(pattern)) return err("Pattern is too large or contains nested quantifiers that can stall the server.");
         const maxResults = a.unlimited ? 5000 : Math.min(2000, Math.max(1, Number(a.maxResults) || 100));
         const rgExe = a.searchType !== "files" ? findRipgrepExe() : null;
@@ -326,9 +355,9 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
       try {
         const targetPath = a.path || a.file_path || a.file;
         if (!targetPath) return err("Missing 'path' parameter.");
-        const secWhy = rt.secretReadPolicy("hash", targetPath);
+        const resolvedPath = resolveToolPath(targetPath);
+        const secWhy = rt.secretReadPolicy("hash", resolvedPath);
         if (secWhy) return err(secWhy);
-        const resolvedPath = path.resolve(targetPath);
         if (!fs.existsSync(resolvedPath)) return err(`File not found: ${resolvedPath}`);
         const stat = fs.statSync(resolvedPath);
         if (stat.isDirectory()) return err(`Target is a directory: ${resolvedPath}`);
@@ -348,9 +377,9 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
       try {
         const targetPath = a.path || a.file_path || a.file;
         if (!targetPath) return err("Missing 'path' parameter.");
-        const secWhy = rt.secretReadPolicy("read binary", targetPath);
+        const resolvedPath = resolveToolPath(targetPath);
+        const secWhy = rt.secretReadPolicy("read binary", resolvedPath);
         if (secWhy) return err(secWhy);
-        const resolvedPath = path.resolve(targetPath);
         if (!fs.existsSync(resolvedPath)) return err(`File not found: ${resolvedPath}`);
         const stat = fs.statSync(resolvedPath);
         if (stat.isDirectory()) return err(`Path is a directory, not a file: ${resolvedPath}`);
@@ -377,7 +406,7 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
         if (!targetPath) return err("Missing 'path' parameter.");
         const base64Data = a.base64_data || a.base64 || a.data;
         if (typeof base64Data !== "string") return err("Missing 'base64_data' parameter.");
-        const resolvedPath = path.resolve(targetPath);
+        const resolvedPath = resolveToolPath(targetPath);
         const blocked = rt.pathPolicy("overwrite", resolvedPath);
         if (blocked) return err(blocked);
         return await rt.withLock("file:" + rt.normPath(resolvedPath), async () => {
@@ -409,8 +438,8 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
         const src = a.source || a.path;
         const dest = a.destination || a.dest;
         if (!src || !dest) return err("Both 'source' and 'destination' parameters are required.");
-        const resolvedSrc = path.resolve(src);
-        const resolvedDest = path.resolve(dest);
+        const resolvedSrc = resolveToolPath(src);
+        const resolvedDest = resolveToolPath(dest);
         const secWhy = rt.secretReadPolicy("archive", resolvedSrc);
         if (secWhy) return err(secWhy);
         const blocked = rt.pathPolicy("overwrite", resolvedDest);
@@ -448,8 +477,8 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
         const src = a.source || a.path;
         const dest = a.destination || a.dest;
         if (!src || !dest) return err("Both 'source' and 'destination' parameters are required.");
-        const resolvedSrc = path.resolve(src);
-        const resolvedDest = path.resolve(dest);
+        const resolvedSrc = resolveToolPath(src);
+        const resolvedDest = resolveToolPath(dest);
         const blocked = rt.pathPolicy("extract", resolvedDest);
         if (blocked) return err(blocked);
         if (!fs.existsSync(resolvedSrc)) return err(`Source archive not found: ${resolvedSrc}`);
@@ -474,7 +503,7 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     zip_create: async a => {
       try {
         if (!a.source || !a.destination) return err("source and destination are required.");
-        const source = path.resolve(a.source), destination = path.resolve(a.destination);
+        const source = resolveToolPath(a.source), destination = resolveToolPath(a.destination);
         const secWhy = rt.secretReadPolicy("archive", source);
         if (secWhy) return err(secWhy);
         const blocked = rt.pathPolicy("overwrite", destination);
@@ -497,7 +526,7 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     zip_extract: async a => {
       try {
         if (!a.source || !a.destination) return err("source and destination are required.");
-        const source = path.resolve(a.source), destination = path.resolve(a.destination);
+        const source = resolveToolPath(a.source), destination = resolveToolPath(a.destination);
         const blocked = rt.pathPolicy("extract", destination);
         if (blocked) return err(blocked);
         return await rt.withPathLocks([source, destination], async () => {
@@ -512,7 +541,7 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
     git_control: async a => {
       try {
         if (!a.path) return err("path is required.");
-        const cwd = path.resolve(a.path);
+        const cwd = resolveToolPath(a.path);
         const action = String(a.action || "status").toLowerCase();
         return await rt.withLock("git:" + rt.normPath(cwd), async () => {
           if (action === "status") {
@@ -565,18 +594,24 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
             } catch {}
           }
         }
-        const s = fs.statSync(a.path);
-        if (s.isFile()) countFile(a.path);
-        else if (s.isDirectory()) scan(a.path);
+        const targetPath = resolveToolPath(a.path);
+        const secWhy = rt.secretReadPolicy("read", targetPath);
+        if (secWhy) return err(secWhy);
+        const s = fs.statSync(targetPath);
+        if (s.isFile()) countFile(targetPath);
+        else if (s.isDirectory()) scan(targetPath);
         else return err("Path is neither file nor directory");
-        return ok(JSON.stringify({ path: a.path, totalLines: total, blankLines: blank, commentLines: comment, codeLines: total - blank - comment, byExtension: byExt }, null, 2));
+        return ok(JSON.stringify({ path: targetPath, totalLines: total, blankLines: blank, commentLines: comment, codeLines: total - blank - comment, byExtension: byExt }, null, 2));
       } catch (e) { return err(e.message); }
     },
 
     find_functions: async a => {
       try {
-        const content = fs.readFileSync(a.path, "utf-8");
-        const ext = path.extname(a.path).toLowerCase();
+        const targetPath = resolveToolPath(a.path);
+        const secWhy = rt.secretReadPolicy("read", targetPath);
+        if (secWhy) return err(secWhy);
+        const content = fs.readFileSync(targetPath, "utf-8");
+        const ext = path.extname(targetPath).toLowerCase();
         let pattern;
         if (ext === ".py") pattern = /^(async\s+)?def\s+(\w+)/gm;
         else if ([".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx"].includes(ext)) pattern = /^(export\s+)?(async\s+)?function\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\(/gm;
@@ -590,14 +625,17 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
           const name = m[3] || m[4] || m[2] || "anonymous";
           funcs.push(`Line ${lineNum}: ${name}`);
         }
-        return ok(`Found ${funcs.length} functions in ${a.path}:\n${funcs.join("\n")}`);
+        return ok(`Found ${funcs.length} functions in ${targetPath}:\n${funcs.join("\n")}`);
       } catch (e) { return err(e.message); }
     },
 
     extract_imports: async a => {
       try {
-        const content = fs.readFileSync(a.path, "utf-8");
-        const ext = path.extname(a.path).toLowerCase();
+        const targetPath = resolveToolPath(a.path);
+        const secWhy = rt.secretReadPolicy("read", targetPath);
+        if (secWhy) return err(secWhy);
+        const content = fs.readFileSync(targetPath, "utf-8");
+        const ext = path.extname(targetPath).toLowerCase();
         let pattern;
         if (ext === ".py") pattern = /^(?:from\s+(\S+)\s+)?import\s+(.+)/gm;
         else if ([".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx"].includes(ext)) pattern = /^(?:import\s+.+from\s+['"](.+)['"];?|.*\brequire\(\s*['"][^'"]+['"]\s*\).*)$/gm;
@@ -613,14 +651,18 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
 
     get_dependencies: async a => {
       try {
-        const pkgPath = path.join(a.path, "package.json");
-        const reqPath = path.join(a.path, "requirements.txt");
+        const target = resolveToolPath(a.path);
+        const secWhy = rt.secretReadPolicy("read", target);
+        if (secWhy) return err(secWhy);
+        const isFile = fs.existsSync(target) && fs.statSync(target).isFile();
+        const pkgPath = isFile && path.basename(target).toLowerCase() === "package.json" ? target : path.join(target, "package.json");
+        const reqPath = isFile && path.basename(target).toLowerCase() === "requirements.txt" ? target : path.join(target, "requirements.txt");
         if (fs.existsSync(pkgPath)) {
-          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8").replace(/^\uFEFF/, ""));
           return ok(JSON.stringify({ type: "npm", dependencies: pkg.dependencies || {}, devDependencies: pkg.devDependencies || {} }, null, 2));
         }
         if (fs.existsSync(reqPath)) {
-          const reqs = fs.readFileSync(reqPath, "utf-8").split("\n").filter(l => l.trim() && !l.startsWith("#"));
+          const reqs = fs.readFileSync(reqPath, "utf-8").replace(/^\uFEFF/, "").split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith("#"));
           return ok(JSON.stringify({ type: "pip", dependencies: reqs }, null, 2));
         }
         return err("No package.json or requirements.txt found");
@@ -631,7 +673,7 @@ function createFileTools({ rt, ps, ok, err, execFileAsync, escapePsString }) {
       try {
         const targetPath = a.path || a.file_path;
         if (!targetPath) return err("Missing required 'path' parameter.");
-        const resolved = path.resolve(targetPath);
+        const resolved = resolveToolPath(targetPath);
         if (!fs.existsSync(resolved)) return ok(JSON.stringify({ exists: false, path: resolved }));
         const stat = fs.statSync(resolved);
         return ok(JSON.stringify({ exists: true, path: resolved, isDirectory: stat.isDirectory(), isFile: stat.isFile(), sizeBytes: stat.size, modified: stat.mtime.toISOString() }, null, 2));

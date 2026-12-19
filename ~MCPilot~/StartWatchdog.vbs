@@ -12,12 +12,23 @@ launcher = fso.BuildPath(baseDir, "StartMCPilot.ps1")
 powershell = fso.BuildPath(fso.GetSpecialFolder(0), "System32\WindowsPowerShell\v1.0\powershell.exe")
 
 ' Priority 1: Direct node.exe execution (100% headless, zero console host allocation)
-nodeExe = "C:\Program Files\nodejs\node.exe"
-If Not fso.FileExists(nodeExe) Then
-    nodeExe = shell.ExpandEnvironmentStrings("%ProgramFiles%\nodejs\node.exe")
-End If
+nodeExe = ""
+Dim candNodes, cNode
+candNodes = Array( _
+    shell.ExpandEnvironmentStrings("%ProgramFiles%\nodejs\node.exe"), _
+    "C:\Program Files\nodejs\node.exe", _
+    shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\nodejs\node.exe"), _
+    shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\nodejs\node.exe"), _
+    shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%\nodejs\node.exe") _
+)
+For Each cNode In candNodes
+    If cNode <> "" And fso.FileExists(cNode) Then
+        nodeExe = cNode
+        Exit For
+    End If
+Next
 
-If fso.FileExists(nodeExe) And fso.FileExists(watchdogPath) Then
+If nodeExe <> "" And fso.FileExists(watchdogPath) Then
     shell.CurrentDirectory = baseDir
     exitCode = shell.Run("""" & nodeExe & """ """ & watchdogPath & """", 0, True)
     WScript.Quit exitCode

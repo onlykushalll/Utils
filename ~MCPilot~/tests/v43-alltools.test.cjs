@@ -64,7 +64,7 @@ before(async () => {
 
   server = spawn(process.execPath, [path.join(ROOT, "mcpilot.cjs"), "--http", "--port", String(PORT)], {
     cwd: ROOT, stdio: "ignore", windowsHide: true,
-    env: { ...process.env, MCPILOT_TOKEN: KEY, MCPILOT_LOG_DIR: path.join(TMP, "logs"), MCPILOT_HOME: path.join(TMP, "home"), MCPILOT_POLICY_FILE: path.join(TMP, "policy.json"), MCPILOT_ADMIN_HASH_FILE: path.join(TMP, "missing-admin-hash") }
+    env: { ...process.env, MCPILOT_TOKEN: KEY, MCPILOT_LOG_DIR: path.join(TMP, "logs"), MCPILOT_HOME: path.join(TMP, "home"), MCPILOT_POLICY_FILE: path.join(TMP, "policy.json"), MCPILOT_ADMIN_HASH_FILE: path.join(TMP, "missing-admin-hash"), MCPILOT_OAUTH_CLIENTS_FILE: path.join(TMP, ".mcpilot-oauth-clients.json") }
   });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(BASE + "/health")).ok) return; } catch {} await sleep(200); }
   throw new Error("Server failed to start in v43-alltools test");

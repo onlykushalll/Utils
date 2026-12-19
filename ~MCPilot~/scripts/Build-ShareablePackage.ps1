@@ -1,112 +1,179 @@
-$ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.IO.Compression
-
-$Workspace = Split-Path -Parent $PSScriptRoot
-$PackageRoot = Join-Path $Workspace "MCPilot-Shareable"
-if (-not (Test-Path -LiteralPath $PackageRoot -PathType Container)) { New-Item -ItemType Directory -Path $PackageRoot -Force | Out-Null }
-$PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
-$ArchivePath = Join-Path $Workspace "MCPilot-Shareable.zip"
-$BuildPath = Join-Path $Workspace ("MCPilot-Shareable." + [guid]::NewGuid().ToString("N") + ".building")
-if ((Split-Path -Parent $ArchivePath) -ne $Workspace -or (Split-Path -Parent $BuildPath) -ne $Workspace) {
-    throw "Package paths must remain inside the MCPilot project directory."
-}
-
-# Sync templates from packaging/, canonical runtime from root, docs, scripts, and native binary.
-$PackagingDir = Join-Path $Workspace "packaging"
-if (Test-Path -LiteralPath $PackagingDir -PathType Container) {
-    Get-ChildItem -LiteralPath $PackagingDir -File | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $PackageRoot $_.Name) -Force
-    }
-}
-$CanonicalFiles = @(
-    "mcpilot.cjs", "mcpilot-oauth.cjs", "mcpilot-runtime.cjs", "watchdog.cjs", "StartMCPilot.ps1",
-    "StopMCPilot.ps1", "StartWatchdog.vbs", "README.md", "SETUP.md"
+﻿# Copyright (c) 2026 Kushal — Build clean zero-EXE cross-system MCPilot-Portable.zip & sync MCPilot-Shareable
+[CmdletBinding()]
+param(
+    [switch]$IncludeLegacyRootZip
 )
-foreach ($Name in $CanonicalFiles) {
-    $Source = Join-Path $Workspace $Name
-    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "Canonical package source is missing: $Name" }
-    Copy-Item -LiteralPath $Source -Destination (Join-Path $PackageRoot $Name) -Force
-}
-if (Test-Path -LiteralPath (Join-Path $Workspace "scripts\Configure-Elevation.ps1")) {
-    Copy-Item -LiteralPath (Join-Path $Workspace "scripts\Configure-Elevation.ps1") -Destination (Join-Path $PackageRoot "Configure-Elevation.ps1") -Force
-}
-if (Test-Path -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md")) {
-    Copy-Item -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md") -Destination (Join-Path $PackageRoot "mcpilot-plugin.md") -Force
-}
-$NativeExe = Join-Path $Workspace "bin\mcpilot-native.exe"
-if (Test-Path -LiteralPath $NativeExe -PathType Leaf) {
-    $BinTarget = Join-Path $PackageRoot "bin"
-    if (-not (Test-Path -LiteralPath $BinTarget)) { New-Item -ItemType Directory -Path $BinTarget -Force | Out-Null }
-    Copy-Item -LiteralPath $NativeExe -Destination (Join-Path $BinTarget "mcpilot-native.exe") -Force
+
+$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Workspace = (Resolve-Path (Join-Path $ScriptDir "..")).Path
+$PackageRoot = Join-Path $Workspace "MCPilot-Shareable"
+$DistDir = Join-Path $Workspace "dist"
+$ArchivePath = Join-Path $DistDir "MCPilot-Portable.zip"
+$ShaPath = "$ArchivePath.sha256"
+$ManifestPath = Join-Path $DistDir "manifest.json"
+$BuildDir = Join-Path $DistDir ("stage-" + [guid]::NewGuid().ToString("N"))
+$BuildZip = Join-Path $DistDir ("MCPilot-Portable." + [guid]::NewGuid().ToString("N") + ".building")
+
+New-Item -ItemType Directory -Force -Path $PackageRoot | Out-Null
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+
+# Sync clean shared code into MCPilot-Shareable (for local PC2 packaging workflows) without overwriting PC2 credentials
+$SharedFiles = @(
+    "mcpilot.cjs",
+    "mcpilot-runtime.cjs",
+    "mcpilot-oauth.cjs",
+    "watchdog.cjs",
+    "StartMCPilot.ps1",
+    "StopMCPilot.ps1",
+    "StartWatchdog.vbs",
+    "UpdateMCPilot.ps1",
+    "README.md",
+    "SETUP.md",
+    "LICENSE"
+)
+
+foreach ($Name in $SharedFiles) {
+    $Src = Join-Path $Workspace $Name
+    if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) { throw "Required file is missing: $Src" }
+    Copy-Item -LiteralPath $Src -Destination (Join-Path $PackageRoot $Name) -Force
 }
 
-$SrcSource = Join-Path $Workspace "src"
-$SrcTarget = Join-Path $PackageRoot "src"
-if (-not (Test-Path -LiteralPath $SrcSource -PathType Container)) { throw "Source directory is missing: src" }
-if (Test-Path -LiteralPath $SrcTarget) { Remove-Item -LiteralPath $SrcTarget -Recurse -Force }
-Copy-Item -LiteralPath $SrcSource -Destination $SrcTarget -Recurse -Force
-
-$DashboardSource = Join-Path $Workspace "dashboard"
-$DashboardTarget = Join-Path $PackageRoot "dashboard"
-if (-not (Test-Path -LiteralPath $DashboardTarget)) { New-Item -ItemType Directory -Path $DashboardTarget -Force | Out-Null }
-foreach ($Name in @("app.js", "app.css", "index.html", "authorize.html", "favicon.svg", "health.html", "health.css", "health.js")) {
-    $Source = Join-Path $DashboardSource $Name
-    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "Dashboard source is missing: $Name" }
-}
-foreach ($File in Get-ChildItem -LiteralPath $DashboardSource -File) {
-    Copy-Item -LiteralPath $File.FullName -Destination (Join-Path $DashboardTarget $File.Name) -Force
+$PackagingFiles = Get-ChildItem -LiteralPath (Join-Path $Workspace "packaging") -File -ErrorAction SilentlyContinue
+foreach ($Pf in $PackagingFiles) {
+    Copy-Item -LiteralPath $Pf.FullName -Destination (Join-Path $PackageRoot $Pf.Name) -Force
 }
 
-# Remove a stale, accidentally nested duplicate dashboard from old package builds.
-$StaleDashboard = Join-Path $DashboardTarget "dashboard"
-if (Test-Path -LiteralPath $StaleDashboard) {
-    $StaleDashboardFull = (Resolve-Path -LiteralPath $StaleDashboard).Path
-    $PackagePrefix = $PackageRoot.TrimEnd('\') + '\'
-    if (-not $StaleDashboardFull.StartsWith($PackagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to remove a dashboard path outside the package directory."
-    }
-    Remove-Item -LiteralPath $StaleDashboardFull -Recurse -Force
+foreach ($DirName in @("src", "dashboard")) {
+    $SrcDir = Join-Path $Workspace $DirName
+    if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) { throw "Required directory is missing: $SrcDir" }
+    $DestDir = Join-Path $PackageRoot $DirName
+    if (Test-Path -LiteralPath $DestDir) { Remove-Item -LiteralPath $DestDir -Recurse -Force }
+    Copy-Item -LiteralPath $SrcDir -Destination $DestDir -Recurse -Force
 }
 
-$Stream = [IO.File]::Open($BuildPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-$Archive = $null
-$EntryCount = 0
+# Build clean zero-EXE cross-platform portable ZIP in isolated staging directory
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 try {
-    $Archive = [IO.Compression.ZipArchive]::new($Stream, [IO.Compression.ZipArchiveMode]::Create, $false)
-    foreach ($File in Get-ChildItem -LiteralPath $PackageRoot -Recurse -File) {
-        $RelativePath = $File.FullName.Substring($PackageRoot.Length + 1).Replace('\', '/')
-        $Name = $File.Name.ToLowerInvariant()
-        if ($Name -in @(".mcpilot-token", ".mcpilot-admin-hash", ".mcpilot-config.json", ".mcpilot-policy.json", ".mcpilot-peer.json", "peer.json", "credentials.json", "config.yml", "mcpilot_claude_config.json") -or
-            $Name.StartsWith(".mcpilot-oauth-clients.json") -or $Name.StartsWith(".mcpilot-admin-hash.") -or
-            $RelativePath.StartsWith("logs/") -or $Name.EndsWith(".part") -or $Name.EndsWith(".log")) {
-            continue
-        }
-        $Entry = $Archive.CreateEntry($RelativePath, [IO.Compression.CompressionLevel]::Optimal)
-        $InputStream = $File.OpenRead()
-        $OutputStream = $Entry.Open()
-        try { $InputStream.CopyTo($OutputStream) }
-        finally { $OutputStream.Dispose(); $InputStream.Dispose() }
-        $EntryCount += 1
-    }
-    $Archive.Dispose()
-    $Archive = $null
-    $Stream.Dispose()
-    $Stream = $null
-    Move-Item -LiteralPath $BuildPath -Destination $ArchivePath -Force
-    foreach ($StaleBuild in Get-ChildItem -LiteralPath $Workspace -Filter "MCPilot-Shareable.*.building" -File) {
-        if ((Split-Path -Parent $StaleBuild.FullName) -eq $Workspace -and $StaleBuild.Name -match '^MCPilot-Shareable\.[0-9a-f]{32}\.building$') {
-            Remove-Item -LiteralPath $StaleBuild.FullName -Force
-        }
-    }
-}
-finally {
-    if ($Archive) { $Archive.Dispose() }
-    if ($Stream) { $Stream.Dispose() }
-}
+    New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
-[pscustomobject]@{
-    Archive = $ArchivePath
-    Bytes = (Get-Item -LiteralPath $ArchivePath).Length
-    Entries = $EntryCount
-    MachineCredentialsIncluded = $false
-} | Format-List
+    foreach ($Name in $SharedFiles) {
+        Copy-Item -LiteralPath (Join-Path $Workspace $Name) -Destination (Join-Path $BuildDir $Name) -Force
+    }
+
+    # Include portable installers/launchers (Windows cmd/ps1 + macOS/Linux bash), NEVER machine secrets or .exe binaries
+    $PortablePkgFiles = @(
+        "SETUP.cmd",
+        "SETUP.bat",
+        "START.cmd",
+        "START.bat",
+        "STOP.cmd",
+        "STOP.bat",
+        "SetupMCPilot.ps1",
+        "setup.sh",
+        "start.sh",
+        "stop.sh",
+        "config.example.yml",
+        "README.txt"
+    )
+    foreach ($Name in $PortablePkgFiles) {
+        $Src = Join-Path (Join-Path $Workspace "packaging") $Name
+        if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) { throw "Required packaging file missing: $Src" }
+        Copy-Item -LiteralPath $Src -Destination (Join-Path $BuildDir $Name) -Force
+    }
+
+    foreach ($DirName in @("src", "dashboard")) {
+        Copy-Item -LiteralPath (Join-Path $Workspace $DirName) -Destination (Join-Path $BuildDir $DirName) -Recurse -Force
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $Workspace "scripts\Harden-Windows.ps1") -PathType Leaf) {
+        Copy-Item -LiteralPath (Join-Path $Workspace "scripts\Harden-Windows.ps1") -Destination (Join-Path $BuildDir "Harden-Windows.ps1") -Force
+    }
+    if (Test-Path -LiteralPath (Join-Path $PackageRoot "Configure-Elevation.ps1") -PathType Leaf) {
+        Copy-Item -LiteralPath (Join-Path $PackageRoot "Configure-Elevation.ps1") -Destination (Join-Path $BuildDir "Configure-Elevation.ps1") -Force
+    }
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $BuildDir "docs") | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Workspace "docs\mcpilot-plugin.md") -Destination (Join-Path $BuildDir "docs\mcpilot-plugin.md") -Force
+
+    # Sanity-check required dashboard assets and verify zero secret / exe leakage
+    foreach ($ReqAsset in @("app.js", "app.css", "index.html", "authorize.html", "authorize.js", "download.html", "download.css", "download.js", "pc2.html", "pc2.js", "favicon.svg", "health.html", "health.css", "health.js")) {
+        $AssetPath = Join-Path (Join-Path $BuildDir "dashboard") $ReqAsset
+        if (-not (Test-Path -LiteralPath $AssetPath -PathType Leaf)) {
+            throw "Required dashboard asset missing: $AssetPath"
+        }
+    }
+
+    $Archive = [System.IO.Compression.ZipFile]::Open($BuildZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    $AddedCount = 0
+    try {
+        $Files = Get-ChildItem -LiteralPath $BuildDir -Recurse -File | Sort-Object FullName
+        foreach ($File in $Files) {
+            $Name = $File.Name
+            $RelativePath = $File.FullName.Substring($BuildDir.Length + 1).Replace('\', '/')
+            if ($Name.EndsWith(".exe") -or $Name.StartsWith(".mcpilot-") -or $Name -in @("credentials.json", "config.yml", "peer.json", "mcpilot_claude_config.json")) {
+                throw "Security guard blocked forbidden file from portable archive: $RelativePath"
+            }
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $File.FullName, $RelativePath, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            $AddedCount++
+        }
+    } finally {
+        $Archive.Dispose()
+    }
+
+    # Verify archive integrity and exclusion policy
+    $CheckZip = [System.IO.Compression.ZipFile]::OpenRead($BuildZip)
+    try {
+        $EntryNames = @($CheckZip.Entries | ForEach-Object { $_.FullName })
+    } finally {
+        $CheckZip.Dispose()
+    }
+
+    $Forbidden = @($EntryNames | Where-Object {
+        $Leaf = Split-Path -Leaf $_
+        $Leaf.EndsWith(".exe") -or $Leaf.StartsWith(".mcpilot-") -or $Leaf -in @("credentials.json", "config.yml", "peer.json", "mcpilot_claude_config.json") -or $_.StartsWith("logs/")
+    })
+    if ($Forbidden.Count -gt 0) {
+        throw "Forbidden entries detected in portable ZIP: $($Forbidden -join ', ')"
+    }
+
+    if (Test-Path -LiteralPath $ArchivePath) { Remove-Item -LiteralPath $ArchivePath -Force }
+    Move-Item -LiteralPath $BuildZip -Destination $ArchivePath -Force
+
+    if ($IncludeLegacyRootZip) {
+        Copy-Item -LiteralPath $ArchivePath -Destination (Join-Path $Workspace "MCPilot-Shareable.zip") -Force
+    }
+
+    $Hash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Size = (Get-Item -LiteralPath $ArchivePath).Length
+    [IO.File]::WriteAllText($ShaPath, "$Hash  MCPilot-Portable.zip`n", (New-Object Text.UTF8Encoding($false)))
+
+    $Manifest = [ordered]@{
+        name        = "MCPilot"
+        version     = "4.0.0"
+        build       = "4.4.0"
+        author      = "Kushal"
+        license     = "MIT"
+        copyright   = "Copyright (c) 2026 Kushal"
+        builtAt     = (Get-Date).ToUniversalTime().ToString("o")
+        sacSafe     = $true
+        zeroExe     = $true
+        entryCount  = $AddedCount
+        files       = @(
+            [ordered]@{
+                name   = "MCPilot-Portable.zip"
+                bytes  = $Size
+                sha256 = $Hash
+                url    = "/download/MCPilot-Portable.zip"
+            }
+        )
+    }
+    [IO.File]::WriteAllText($ManifestPath, ($Manifest | ConvertTo-Json -Depth 6) + "`n", (New-Object Text.UTF8Encoding($false)))
+
+    Write-Output "Built $($ArchivePath): $Size bytes ($AddedCount entries), SHA256=$Hash, zero .exe binaries, zero secrets."
+} finally {
+    Remove-Item -LiteralPath $BuildDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $BuildZip -Force -ErrorAction SilentlyContinue
+}

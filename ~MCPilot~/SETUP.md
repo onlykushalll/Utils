@@ -12,14 +12,17 @@ The MCPilot key has already been migrated to `.mcpilot-token` without changing i
 
 The watchdog is bound to `127.0.0.1:27878`. One limited-privilege `MCPilot_Watchdog` logon task starts it and asks Task Scheduler to retry if it exits. The watchdog supervises its own MCPilot and configured tunnel children; if another process already owns port 7878, it does not terminate that process. Use `..\kill-mcpilot.vbs` to stop MCPilot and only the watchdog's own process tree.
 
-## Install on another Windows machine
+## Install on another machine (Windows, macOS, Linux — Smart App Control safe)
 
-1. Extract `MCPilot-Shareable.zip` to a permanent local folder.
-2. Double-click `SETUP.bat`.
-3. Setup installs Node.js LTS if needed, creates a random per-machine key when none exists, restricts its ACL to the current Windows user and SYSTEM, registers one limited-privilege logon task with restart-on-failure, and starts MCPilot.
-4. Open `http://127.0.0.1:7878/app` when you want the control room. Starting MCPilot does not open a browser. The new machine's key is stored in its `.mcpilot-token` file and is never printed by setup.
+Copyright © 2026 **Kushal** · MIT License.
 
-The package intentionally excludes this machine's key, Cloudflare tunnel credentials, OAuth client registrations, and logs. To enable remote access on the destination machine, configure a Cloudflare tunnel and credentials belonging to that machine/account in its own `config.yml` and `credentials.json`. Without a valid local tunnel config and credential, MCPilot runs locally.
+1. Open `/download` on a running MCPilot server (or extract `MCPilot-Portable.zip` / `MCPilot-Shareable.zip` to a permanent local folder).
+2. **One-line terminal install (recommended — bypasses browser Mark-of-the-Web & Windows Smart App Control blocks):**
+   - **Windows PowerShell:** `irm https://<your-host>/install.ps1 | iex`
+   - **macOS / Linux:** `curl -fsSL https://<your-host>/install.sh | bash`
+   Or from an extracted ZIP: double-click `SETUP.cmd` / `SETUP.bat` on Windows (runs `Unblock-File` first) or run `./setup.sh` on macOS/Linux.
+3. Setup installs official signed runtimes (**Node.js LTS** and **Cloudflare `cloudflared`**) matching your OS and CPU architecture (`x64` / `ARM64`), creates a per-machine key with strict user-only permissions, configures Cloudflare Tunnel (**Quick HTTPS URL** `*.trycloudflare.com` by default, Tunnel Token, or `cloudflared tunnel login`), registers startup supervision, and runs `node mcpilot.cjs --self-check` plus a live `/health` probe.
+4. Open `http://127.0.0.1:7878/app` (or the printed public `https://*.trycloudflare.com` URL). Starting MCPilot never leaks existing credentials: portable packages exclude this machine's keys, OAuth clients, logs, and Cloudflare credentials.
 
 ## MCP connections
 

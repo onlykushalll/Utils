@@ -84,9 +84,10 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
   const browserSessions = new Map();
 
   const oauth = createOAuth(AUTH_TOKEN, {
-    clientsFile: path.join(baseDir, ".mcpilot-oauth-clients.json"),
+    clientsFile: process.env.MCPILOT_OAUTH_CLIENTS_FILE || path.join(baseDir, ".mcpilot-oauth-clients.json"),
     authorizePage: path.join(baseDir, "dashboard", "authorize.html"),
-    safeEqual
+    safeEqual,
+    logMessage
   });
 
   function loadConfiguredPublicHosts() {
@@ -689,19 +690,27 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     setAdminEnabled(false, adminKey);
   }
 
-  async function runElevatedBrokerPs(command, timeoutMs = 120000) {
+  async function callAdminBroker(route, payload, timeoutMs = 120000) {
     const sessionKey = getAdminSessionKey();
     const leaseToken = getAdminSessionLease(sessionKey);
     if (!leaseToken) {
       return { ok: false, code: "ADMIN_LEASE_EXPIRED", error: "ADMIN_MODE_REQUIRED: Admin Mode is not unlocked for this session." };
     }
-    const res = await watchdogCall("/admin/ps", { sessionKey, leaseToken, command, timeoutMs }, timeoutMs + 5000);
+    const res = await watchdogCall(route, { sessionKey, leaseToken, ...(payload || {}), timeoutMs }, timeoutMs + 5000);
     if (res && res.statusCode === 403 && res.data && res.data.code === "ADMIN_LEASE_EXPIRED") {
       adminEnabledSessions.delete(sessionKey);
       return { ok: false, code: "ADMIN_LEASE_EXPIRED", error: res.data.error };
     }
     if (res && res.statusCode === 200 && res.data) return res.data;
     return { ok: false, stdout: "", stderr: res?.data?.error || res?.error || "Elevated broker execution failed.", code: 1 };
+  }
+
+  async function runElevatedBrokerPs(command, timeoutMs = 120000) {
+    return callAdminBroker("/admin/ps", { command }, timeoutMs);
+  }
+
+  async function runElevatedBrokerCode(spec = {}, timeoutMs = 120000) {
+    return callAdminBroker("/admin/run", spec, timeoutMs);
   }
 
   function resolveAdminSessionKey(req, suppliedSessionId = "") {
@@ -714,6 +723,24 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     const clientHdr = String(req.headers["x-ai-client"] || req.headers["x-client-id"] || "").trim();
     if (clientHdr && /^[A-Za-z0-9._:-]{1,64}$/.test(clientHdr)) return "client:" + clientHdr;
     return "static:" + crypto.createHash("sha256").update(AUTH_TOKEN).digest("hex").slice(0, 12);
+  }
+
+  async function probeWin32WhoamiElevation() {
+    try {
+      const r = await rt.raceTimeout(
+        rt.runCommand("whoami.exe", ["/groups"], { windowsHide: true }),
+        4000,
+        "whoami elevation check"
+      );
+      if (!r || r.error || r.exitCode !== 0 || !r.stdout) return null;
+      const out = String(r.stdout);
+      const elevated = /S-1-16-(12288|16384)\b/i.test(out);
+      const adminSidEnabled = /S-1-5-32-544\b/i.test(out) && elevated;
+      const integrityLevel = /S-1-16-16384\b/i.test(out) ? "system" : (elevated ? "high" : "medium");
+      return { elevated, integrityLevel, adminSidEnabled };
+    } catch {
+      return null;
+    }
   }
 
   async function checkElevationInfo() {
@@ -732,9 +759,17 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
         }
       } catch {}
     }
+    const whoamiInfo = await probeWin32WhoamiElevation();
+    if (whoamiInfo) {
+      elevationInfoCached = whoamiInfo;
+      isProcAdminCached = whoamiInfo.elevated;
+      return elevationInfoCached;
+    }
     const elevated = await checkIsAdminProcess();
-    elevationInfoCached = { elevated, integrityLevel: elevated ? "high" : "medium", adminSidEnabled: elevated };
-    return elevationInfoCached;
+    if (isProcAdminCached !== null) {
+      elevationInfoCached = { elevated, integrityLevel: elevated ? "high" : "medium", adminSidEnabled: elevated };
+    }
+    return elevationInfoCached || { elevated, integrityLevel: elevated ? "high" : "unknown", adminSidEnabled: elevated };
   }
 
   async function checkIsAdminProcess() {
@@ -750,13 +785,22 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
         }
       } catch {}
     }
+    const whoamiInfo = await probeWin32WhoamiElevation();
+    if (whoamiInfo) {
+      elevationInfoCached = whoamiInfo;
+      isProcAdminCached = whoamiInfo.elevated;
+      return isProcAdminCached;
+    }
     try {
       const r = await rt.runPsPooled(
         "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
-        5000
+        12000
       );
-      isProcAdminCached = !r.error && String(r.stdout || "").toLowerCase().includes("true");
-      return isProcAdminCached;
+      if (!r.error) {
+        isProcAdminCached = String(r.stdout || "").toLowerCase().includes("true");
+        return isProcAdminCached;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -811,6 +855,7 @@ function createSecurity({ baseDir, rt, safeEqual, replaceFileAtomically, logMess
     lockAdminSession,
     canUseElevatedBroker,
     runElevatedBrokerPs,
+    runElevatedBrokerCode,
     resolveAdminSessionKey,
     checkElevationInfo,
     checkIsAdminProcess,
