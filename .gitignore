@@ -7,8 +7,18 @@ logs/
 *.tmp
 *.bak
 *.swp
+*.lock
 .DS_Store
 Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
 
 # Node
 node_modules/

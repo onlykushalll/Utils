@@ -127,60 +127,42 @@ def read_stdout_thread(session):
     except Exception:
         pass
 
+def _spawn_session():
+    node_cmd = local_node if os.path.exists(local_node) else "node"
+    child = subprocess.Popen(
+        [node_cmd, MCPILOT_PATH],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        cwd=ENGINE_DIR,
+    )
+    add_process_to_job(child._handle)
+    session = {
+        "process": child,
+        "pending_requests": {},
+        "responses": {},
+        "sse_handler": None,
+        "lock": threading.Lock(),
+    }
+    threading.Thread(target=read_stdout_thread, args=(session,), daemon=True).start()
+    return session
+
+
 def get_or_create_session(session_id=None):
     global default_session
     if not session_id:
         with default_session_lock:
             if not default_session or default_session["process"].poll() is not None:
-                node_cmd = local_node if os.path.exists(local_node) else "node"
-                child = subprocess.Popen(
-                    [node_cmd, MCPILOT_PATH],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    bufsize=1,
-                    cwd=ENGINE_DIR
-                )
-                add_process_to_job(child._handle)
-                
-                session = {
-                    "process": child,
-                    "pending_requests": {},
-                    "responses": {},
-                    "sse_handler": None,
-                    "lock": threading.Lock()
-                }
-                
-                threading.Thread(target=read_stdout_thread, args=(session,), daemon=True).start()
-                default_session = session
+                default_session = _spawn_session()
             return default_session
-    else:
-        with sessions_lock:
-            session = sessions.get(session_id)
-            if not session or session["process"].poll() is not None:
-                node_cmd = local_node if os.path.exists(local_node) else "node"
-                child = subprocess.Popen(
-                    [node_cmd, MCPILOT_PATH],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    bufsize=1,
-                    cwd=ENGINE_DIR
-                )
-                add_process_to_job(child._handle)
-                
-                session = {
-                    "process": child,
-                    "pending_requests": {},
-                    "responses": {},
-                    "sse_handler": None,
-                    "lock": threading.Lock()
-                }
-                threading.Thread(target=read_stdout_thread, args=(session,), daemon=True).start()
-                sessions[session_id] = session
-            return session
+    with sessions_lock:
+        session = sessions.get(session_id)
+        if not session or session["process"].poll() is not None:
+            session = _spawn_session()
+            sessions[session_id] = session
+        return session
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
@@ -192,19 +174,23 @@ class McpSseBridgeHandler(http.server.BaseHTTPRequestHandler):
 
     def end_headers(self):
         origin = self.headers.get("Origin")
-        if origin and (origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost") or origin.startswith("http://[::1]")):
+        # Only allow localhost origins for CORS
+        if origin and (
+            origin.startswith("http://127.0.0.1")
+            or origin.startswith("http://localhost")
+            or origin.startswith("http://[::1]")
+        ):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Credentials", "true")
-        else:
-            # SECURITY FIX: Removed wildcard CORS — only localhost origins allowed
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        
+
         req_headers = self.headers.get("Access-Control-Request-Headers")
         if req_headers:
             self.send_header("Access-Control-Allow-Headers", req_headers)
         else:
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, *")
-            
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
+
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         super().end_headers()
 
@@ -295,22 +281,24 @@ class McpSseBridgeHandler(http.server.BaseHTTPRequestHandler):
                 session["process"].stdin.write(post_data + "\n")
                 session["process"].stdin.flush()
             except Exception as exc:
+                with session["lock"]:
+                    session["pending_requests"].pop(msg_id, None)
                 self.send_response(500)
                 self.end_headers()
                 self.wfile.write(str(exc).encode("utf-8"))
                 return
 
-            if event.wait(timeout=15.0):
-                with session["lock"]:
-                    response_data = session["responses"].pop(msg_id, None)
-                    session["pending_requests"].pop(msg_id, None)
+            signaled = event.wait(timeout=15.0)
+            with session["lock"]:
+                response_data = session["responses"].pop(msg_id, None)
+                session["pending_requests"].pop(msg_id, None)
 
-                if response_data:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(response_data.encode("utf-8"))
-                    return
+            if signaled and response_data:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(response_data.encode("utf-8"))
+                return
 
             self.send_response(504)
             self.end_headers()

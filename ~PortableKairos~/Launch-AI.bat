@@ -21,13 +21,13 @@ echo.
 echo Cleaning up previous sessions...
 taskkill /f /im llama-server.exe >nul 2>&1
 taskkill /f /im Sbroenne.WindowsMcp.exe >nul 2>&1
-powershell -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sse_bridge.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
-powershell -Command "Get-WmiObject Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sse_bridge.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sse_bridge.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
 
-:: Get the drive letter of this batch script dynamically
-set DRIVE=%~d0
-set ENGINE_DIR=%DRIVE%\engine
-set LOG_FILE=%DRIVE%\kairos_server.log
+:: Resolve the directory of this batch script (works from USB root or any subfolder)
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
+set "ENGINE_DIR=%APP_DIR%\engine"
+set "LOG_FILE=%APP_DIR%\kairos_server.log"
 
 :: Verification: check if engine exists
 if not exist "%ENGINE_DIR%\llama-server.exe" (
@@ -60,11 +60,11 @@ goto choice_done
 set CHOICE_ERR=2
 set MODEL_NAME=qwen2.5-coder-1.5b-instruct-q4_k_m.gguf
 set MODEL_DESC=Qwen 2.5 Coder 1.5B (Low-RAM Tools/Coding)
-set CHAT_TEMPLATE=--chat-template-file "%DRIVE%\models\qwen_template.jinja"
+set CHAT_TEMPLATE=--chat-template-file "%APP_DIR%\models\qwen_template.jinja"
 
 :choice_done
 
-set MODEL_PATH=%DRIVE%\models\%MODEL_NAME%
+set "MODEL_PATH=%APP_DIR%\models\%MODEL_NAME%"
 
 echo.
 echo =======================================================
@@ -77,7 +77,7 @@ echo.
 
 if not exist "%MODEL_PATH%" (
     echo [ERROR] Selected model file not found at %MODEL_PATH%!
-    echo Please make sure the model is located in %DRIVE%\models\
+    echo Please make sure the model is located in %APP_DIR%\models\
     pause
     exit /b
 )
@@ -125,11 +125,11 @@ if %errorlevel% equ 0 (
 )
 echo Selected Port: %PORT%
 
-:: Dynamic RAM and Context optimization
+:: Dynamic RAM and Context optimization (uses PowerShell CIM instead of deprecated wmic)
 echo [3/4] Optimizing RAM and Context size...
 set RAM_GB=8
-for /f "tokens=2 delims==" %%I in ('wmic computersystem get totalphysicalmemory /value 2^>nul') do (
-    set /a RAM_GB=%%I / 1024 / 1024 / 1024
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "[math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)" 2^>nul`) do (
+    set "RAM_GB=%%I"
 )
 set CONTEXT_SIZE=16384
 if %RAM_GB% LEQ 4 (
@@ -183,13 +183,13 @@ if %ELAPSED% gtr %TIMEOUT% (
 goto poll_server
 
 :launch_browser
-echo Launching UI: Connecting browser to Qwen...
+echo Launching UI: Connecting browser to %MODEL_DESC%...
 start http://127.0.0.1:%PORT%
 echo.
-echo Qwen Local Server is active! Keep this command window open while chatting.
+echo Kairos Local Server (%MODEL_DESC%) is active! Keep this command window open while chatting.
 echo.
 echo =======================================================
-echo PRESS ANY KEY TO DISCONNECT QWEN AND EXIT CLEANLY
+echo PRESS ANY KEY TO DISCONNECT KAIROS AND EXIT CLEANLY
 echo =======================================================
 echo.
 
@@ -227,8 +227,7 @@ exit /b
 echo Unloading Kairos from system RAM...
 taskkill /f /im llama-server.exe >nul 2>&1
 taskkill /f /im Sbroenne.WindowsMcp.exe >nul 2>&1
-powershell -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sse_bridge.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
-powershell -Command "Get-WmiObject Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sse_bridge.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sse_bridge.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
 if exist "%LOG_FILE%" del /f /q "%LOG_FILE%"
 echo Done! Safe to unplug the USB drive.
 :: Sleep 2 seconds using ping (input redirection safe)

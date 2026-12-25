@@ -41,22 +41,48 @@ def log_event(msg):
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asrd.log")
     with open(p, "a", encoding="utf-8") as f:
         f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
-    # Log rotation: cap at 500 lines
+    # Rotate only when log exceeds 64 KB instead of reading/rewriting on every call
     try:
-        with open(p, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        if len(lines) > 500:
-            with open(p, "w", encoding="utf-8") as f:
-                f.writelines(lines[-300:])
+        if os.path.getsize(p) > 65536:
+            with open(p, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            if len(lines) > 500:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.writelines(lines[-300:])
     except Exception:
         pass
+
+
+def is_pid_alive(pid):
+    if pid <= 0:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong()
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return exit_code.value == 259  # STILL_ACTIVE
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
 
 def is_blue_pixel(r, g, b):
     return b > 140 and r < 120 and b > r + 30
 
 def main():
     log_event("ASRD Daemon started.")
-    
+
+    # Ensure GetWindowRect and ImageGrab coordinates match on high-DPI displays
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-monitor DPI aware
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
     # Try to switch thread to Default desktop so it can see/interact with the main user desktop
     try:
         u32 = ctypes.windll.user32
@@ -64,13 +90,16 @@ def main():
         u32.OpenDesktopW.restype = ctypes.c_void_p
         u32.SetThreadDesktop.argtypes = [ctypes.c_void_p]
         u32.SetThreadDesktop.restype = ctypes.c_bool
-        
+        u32.CloseDesktop.argtypes = [ctypes.c_void_p]
+        u32.CloseDesktop.restype = ctypes.c_bool
+
         h_desk = u32.OpenDesktopW("Default", 0, False, 0x01FF) # DESKTOP_ALL_ACCESS
         if h_desk:
             if u32.SetThreadDesktop(h_desk):
                 log_event("Successfully switched thread to Default desktop.")
             else:
                 log_event("Failed to SetThreadDesktop to Default.")
+                u32.CloseDesktop(h_desk)
         else:
             log_event("Failed to OpenDesktopW 'Default'.")
     except Exception as e:
@@ -198,9 +227,18 @@ def main():
 if __name__ == '__main__':
     lf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asrd.lock")
     if os.path.exists(lf):
-        try: os.remove(lf)
-        except: sys.exit(0)
-    with open(lf, "w") as f:
+        try:
+            with open(lf, "r", encoding="utf-8") as f:
+                existing_pid = int(f.read().strip())
+            if is_pid_alive(existing_pid):
+                sys.exit(0)
+        except Exception:
+            pass
+        try:
+            os.remove(lf)
+        except Exception:
+            sys.exit(0)
+    with open(lf, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     try:
         main()
@@ -208,5 +246,7 @@ if __name__ == '__main__':
         import traceback
         log_event(f"FATAL:\n{traceback.format_exc()}")
     finally:
-        try: os.remove(lf)
-        except: pass
+        try:
+            os.remove(lf)
+        except Exception:
+            pass
