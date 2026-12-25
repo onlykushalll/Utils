@@ -49,3 +49,32 @@ from facerecog_engine.pad_physics import (
     hamming_distance64,
 )
 from facerecog_engine.adaptive_templates import AdaptiveTemplateStore
+from facerecog_engine.camera_health import (
+    CameraFault,
+    CameraHealth,
+    CameraStatus,
+    Diagnosis,
+    frame_brightness,
+    frame_signature,
+    windows_camera_privacy_blocked,
+)
+from facerecog_engine.enrollment_coverage import (
+    CoverageCollector,
+    CoverageConfig,
+    CoverageResult,
+    CoverageSample,
+    Feedback,
+    Observation,
+    assign_bucket,
+    pose_from_5pt,
+    select_diverse,
+)
+from facerecog_engine.enrollment_gate import (
+    Verdict,
+    check_continuity,
+    list_backups,
+    prune_backups,
+    read_gallery,
+    restore_latest_valid_backup,
+)
+from facerecog_engine import model_prehash

@@ -22,6 +22,39 @@ _ARCFACE_112_DST = np.array(
 )
 
 
+def umeyama_similarity_2d(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Exact 2D Umeyama similarity transform (ported from MajestyGuard face_engine.py)."""
+    num = src.shape[0]
+    src_mean = src.mean(axis=0)
+    dst_mean = dst.mean(axis=0)
+    src_demean = src - src_mean
+    dst_demean = dst - dst_mean
+    A = (dst_demean.T @ src_demean) / num
+    U, S, Vt = np.linalg.svd(A)
+    d = np.ones((2,), dtype=np.float64)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        d[1] = -1
+    T = np.eye(3, dtype=np.float64)
+    rank = np.linalg.matrix_rank(A)
+    if rank == 0:
+        return np.zeros((2, 3), dtype=np.float32)
+    if rank == 1:
+        if np.linalg.det(U) * np.linalg.det(Vt) > 0:
+            T[:2, :2] = U @ Vt
+        else:
+            s = d[1]
+            d[1] = -1
+            T[:2, :2] = U @ np.diag(d) @ Vt
+            d[1] = s
+    else:
+        T[:2, :2] = U @ np.diag(d) @ Vt
+    var_src = float(np.var(src_demean, axis=0).sum())
+    scale = 1.0 if var_src < 1e-8 else float((S @ d) / var_src)
+    T[:2, 2] = dst_mean - scale * (T[:2, :2] @ src_mean)
+    T[:2, :2] *= scale
+    return T[:2, :].astype(np.float32)
+
+
 def _bbox_iou(box_a: Any, box_b: Any) -> float:
     """Compute Intersection-over-Union between two [x1, y1, x2, y2] bounding boxes."""
     try:
@@ -119,7 +152,10 @@ class FaceRecognizer:
         if kps is not None:
             try:
                 src = np.asarray(kps, dtype=np.float32)
-                if src.shape == (5, 2):
+                if src.shape == (5, 2) and np.all(np.isfinite(src)):
+                    matrix = umeyama_similarity_2d(src, _ARCFACE_112_DST)
+                    if np.any(matrix):
+                        return cv2.warpAffine(frame, matrix, (112, 112), borderValue=0.0)
                     matrix, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_112_DST, method=cv2.LMEDS)
                     if matrix is not None:
                         return cv2.warpAffine(frame, matrix, (112, 112), borderValue=0.0)
@@ -176,6 +212,29 @@ class FaceRecognizer:
             return sim if np.isfinite(sim) else 0.0
         except Exception:
             return 0.0
+
+    @staticmethod
+    def score_vs_gallery(embedding: np.ndarray, gallery: np.ndarray) -> Tuple[float, int]:
+        """Vectorized cosine similarity against a (N, D) gallery matrix -> (best_score, best_idx)."""
+        try:
+            q = np.asarray(embedding, dtype=np.float32).ravel()
+            mat = np.asarray(gallery, dtype=np.float32)
+            if q.size == 0 or mat.ndim != 2 or mat.shape[0] == 0 or mat.shape[1] != q.size:
+                return 0.0, -1
+            qn = float(np.linalg.norm(q))
+            if not np.isfinite(qn) or qn < 1e-12:
+                return 0.0, -1
+            row_norms = np.linalg.norm(mat, axis=1)
+            valid = np.isfinite(row_norms) & (row_norms >= 1e-12)
+            if not np.any(valid):
+                return 0.0, -1
+            sims = np.full(mat.shape[0], -1.0, dtype=np.float32)
+            sims[valid] = (mat[valid] / row_norms[valid, None]) @ (q / qn)
+            best_idx = int(np.argmax(sims))
+            best_score = float(sims[best_idx])
+            return (best_score if np.isfinite(best_score) else 0.0), best_idx
+        except Exception:
+            return 0.0, -1
 
     def match_face(self, embedding: np.ndarray, reference_templates: Dict[str, List[np.ndarray]]) -> Tuple[Optional[str], float]:
         """

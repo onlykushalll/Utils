@@ -13,6 +13,7 @@ from facerecog_engine.core.recognizer import FaceRecognizer
 from facerecog_engine.liveness_detector import LivenessDetector
 from facerecog_engine.virtual_camera_detector import is_virtual_camera
 from facerecog_engine.face_quality import measure_face_quality
+from facerecog_engine.camera_health import CameraHealth, frame_brightness, frame_signature
 from facerecog_engine.utils.image import enhance_low_light
 
 logger = logging.getLogger("FaceRecog.Engine")
@@ -32,6 +33,8 @@ class VerificationResult:
     frame_quality: float = 0.0
     primary_face: Optional[Any] = None
     embedding: Optional[np.ndarray] = None
+    liveness_vetoed: bool = False
+    replay_flagged: bool = False
 
 
 class FaceSecurityEngine:
@@ -58,6 +61,7 @@ class FaceSecurityEngine:
         )
         
         self._kalman = BBoxKalmanFilter()
+        self._camera_health = CameraHealth()
         self._reference_templates: Dict[str, List[np.ndarray]] = {}
         self._cap: Optional[cv2.VideoCapture] = None
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -96,6 +100,7 @@ class FaceSecurityEngine:
             eng._recognizer = recognizer
             eng._liveness = liveness
             eng._kalman = BBoxKalmanFilter()
+            eng._camera_health = CameraHealth()
             eng._reference_templates = {}
             eng._cap = None
             eng._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -115,8 +120,16 @@ class FaceSecurityEngine:
         """Register the reference/enrolled user templates in memory."""
         self._reference_templates = templates
 
+    def reset_temporal_buffers(self) -> None:
+        """Reset transient tracking/consensus WITHOUT wiping persistent anti-replay taint."""
+        if hasattr(self._liveness, "reset_temporal_buffers"):
+            self._liveness.reset_temporal_buffers()
+        self._kalman.reset()
+        self._consecutive_matches = 0
+        self._consecutive_liveness = 0
+
     def reset_session(self) -> None:
-        """Reset historical and tracking states."""
+        """Reset historical and tracking states for a genuinely new session."""
         self._liveness.reset_session()
         self._kalman.reset()
         self._consecutive_matches = 0
@@ -154,16 +167,20 @@ class FaceSecurityEngine:
         if frame is None:
             raise CameraError("Failed to retrieve frame from camera.")
 
-        # 3. Obstruction check
+        # 3. Obstruction check — do NOT wipe anti-replay taint on transient lens cover
         if self._is_obstructed(frame):
-            self.reset_session()
+            self.reset_temporal_buffers()
             return VerificationResult(
                 face_count=0, primary_user_present=False,
                 recognition_score=0.0, liveness_score=0.0,
                 liveness_passed=False, virtual_camera_detected=False,
                 camera_obstructed=True,
                 inference_ms=(time.perf_counter() - t_start) * 1000,
+                replay_flagged=bool(getattr(self._liveness, "replay_flagged_this_session", lambda: False)()),
             )
+
+        # Feed frame health stats (black / frozen driver detection)
+        self._camera_health.observe_frame(frame_brightness(frame), frame_signature(frame))
 
         # 4. Low-light contrast enhancement
         enhanced = enhance_low_light(frame, self._clahe)
@@ -171,13 +188,14 @@ class FaceSecurityEngine:
         # 5. Face detection
         faces = self._detector.detect(enhanced)
         if not faces:
-            self.reset_session()
+            self.reset_temporal_buffers()
             return VerificationResult(
                 face_count=0, primary_user_present=False,
                 recognition_score=0.0, liveness_score=0.0,
                 liveness_passed=False, virtual_camera_detected=False,
                 camera_obstructed=False,
                 inference_ms=(time.perf_counter() - t_start) * 1000,
+                replay_flagged=bool(getattr(self._liveness, "replay_flagged_this_session", lambda: False)()),
             )
 
         detected_count = len(faces)
@@ -185,13 +203,14 @@ class FaceSecurityEngine:
         # 6. Select primary face
         primary_face = self._select_primary_face(enhanced, faces)
         if primary_face is None:
-            self.reset_session()
+            self.reset_temporal_buffers()
             return VerificationResult(
                 face_count=0, primary_user_present=False,
                 recognition_score=0.0, liveness_score=0.0,
                 liveness_passed=False, virtual_camera_detected=False,
                 camera_obstructed=False,
                 inference_ms=(time.perf_counter() - t_start) * 1000,
+                replay_flagged=bool(getattr(self._liveness, "replay_flagged_this_session", lambda: False)()),
             )
 
         # 7. Measure face quality (only short-circuit on extreme pitch-black/corrupt <0.12
@@ -214,20 +233,26 @@ class FaceSecurityEngine:
         # 8. Update Kalman filter
         self._kalman.update(primary_face.bbox, time.monotonic())
 
-        # 9. Liveness check
+        # 9. Liveness check (enforce physics vetoes and persistent replay taint)
         if liveness_mode == "full":
             liveness_score = self._liveness.score_full(enhanced, primary_face)
         else:
             liveness_score = self._liveness.score_fast(enhanced, primary_face)
-            
-        liveness_passed = liveness_score >= self.config.liveness_threshold
+
+        liveness_vetoed = bool(getattr(self._liveness, "vetoed", False))
+        replay_flagged = bool(getattr(self._liveness, "replay_flagged_this_session", lambda: False)())
+        liveness_passed = (
+            liveness_score >= self.config.liveness_threshold
+            and not liveness_vetoed
+            and not replay_flagged
+        )
 
         # 10. Recognition check
         recognition_score = 0.0
         primary_user_present = False
         matched_user_id = None
         embedding = None
-        
+
         try:
             embedding = self._recognizer.get_embedding(enhanced, primary_face)
             if self._reference_templates:
@@ -250,11 +275,10 @@ class FaceSecurityEngine:
         else:
             self._consecutive_liveness = 0
 
-        # Apple Secure Enclave Fast-Track: if 2 consecutive frames have ultra-high
-        # recognition (>=0.84), high liveness (>=0.76), and good lighting (>=0.55),
-        # pass consensus in 2 frames (~0.35s) instead of waiting for 3.
         high_conf_fast_track = (
-            self.config.consensus_threshold >= 3
+            not liveness_vetoed
+            and not replay_flagged
+            and self.config.consensus_threshold >= 3
             and self._consecutive_matches >= 2
             and self._consecutive_liveness >= 2
             and recognition_score >= 0.84
@@ -262,8 +286,8 @@ class FaceSecurityEngine:
             and quality.score >= 0.55
         )
         consensus_passed = high_conf_fast_track or (
-            self._consecutive_matches >= self.config.consensus_threshold and
-            self._consecutive_liveness >= self.config.consensus_threshold
+            self._consecutive_matches >= self.config.consensus_threshold
+            and self._consecutive_liveness >= self.config.consensus_threshold
         )
 
         return VerificationResult(
@@ -275,10 +299,12 @@ class FaceSecurityEngine:
             virtual_camera_detected=False,
             camera_obstructed=False,
             inference_ms=(time.perf_counter() - t_start) * 1000,
-            matched_user_id=matched_user_id if consensus_passed else None,
+            matched_user_id=matched_user_id if (primary_user_present and consensus_passed) else None,
             frame_quality=quality.score,
             primary_face=primary_face,
             embedding=embedding,
+            liveness_vetoed=liveness_vetoed,
+            replay_flagged=replay_flagged,
         )
 
     def _read_frame(self) -> Optional[np.ndarray]:
@@ -307,7 +333,10 @@ class FaceSecurityEngine:
     def _primary_face_candidate_score(frame: np.ndarray, face: Any) -> float:
         try:
             x1, y1, x2, y2 = [float(v) for v in face.bbox]
+            det_score = float(getattr(face, "det_score", 0.75))
         except Exception:
+            return -1.0
+        if not all(np.isfinite([x1, y1, x2, y2, det_score])):
             return -1.0
 
         h, w = frame.shape[:2]
@@ -326,10 +355,9 @@ class FaceSecurityEngine:
         dist_x = abs(face_center_x - frame_center_x) / max(1.0, frame_center_x)
         dist_y = abs(face_center_y - frame_center_y) / max(1.0, frame_center_y)
         center_score = max(0.0, 1.0 - ((dist_x + dist_y) / 2.0))
-        
+
         contains_center = x1 <= frame_center_x <= x2 and y1 <= frame_center_y <= y2
         center_bonus = 0.15 if contains_center else 0.0
-        det_score = float(getattr(face, "det_score", 0.75))
 
         return (
             det_score * 0.45 +
