@@ -19,3 +19,29 @@ from facerecog_engine.enrollment import (
     update_adaptive_centroid,
 )
 from facerecog_engine.template_store import TemplateStore
+from facerecog_engine.screen_flash_liveness import (
+    ReflectanceResult,
+    generate_flash_sequence,
+    score_reflectance,
+)
+from facerecog_engine.metrics import (
+    EerResult,
+    ThresholdMetrics,
+    confusion_at_threshold,
+    equal_error_rate,
+)
+from facerecog_engine.pad_physics import (
+    ChromaticStereoResult,
+    LayerEvidence,
+    LivenessFusionResult,
+    POSResult,
+    ScreenBandingResult,
+    compute_dhash64,
+    compute_pos_signal,
+    detect_screen_banding,
+    evaluate_chromatic_stereo,
+    evaluate_pos_multi_roi,
+    fuse_liveness_log_odds,
+    generate_chromatic_challenge,
+    hamming_distance64,
+)

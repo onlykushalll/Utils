@@ -468,7 +468,18 @@ core_mod.detector = detector_submod
 facerecog_engine_mod.core = core_mod
 
 _pkg_root = os.path.dirname(os.path.dirname(__file__))
-for _mod_name in ('enrollment', 'template_store'):
+for _mod_name in (
+    'enrollment',
+    'template_store',
+    'face_quality',
+    'rppg_detector',
+    'depth_liveness',
+    'attention_detector',
+    'liveness_detector',
+    'screen_flash_liveness',
+    'metrics',
+    'pad_physics',
+):
     _mod_file = os.path.join(_pkg_root, 'facerecog_engine', f'{_mod_name}.py')
     if os.path.exists(_mod_file):
         _sp = importlib.util.spec_from_file_location(f'facerecog_engine.{_mod_name}', _mod_file)

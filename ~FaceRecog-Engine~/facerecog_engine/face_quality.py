@@ -1,7 +1,15 @@
-# face_quality.py — Standalone face quality heuristics
+"""Shared face quality heuristics for enrollment and recognition.
+
+Upgraded from MajestyGuard daemon:
+- `visible_face_box()` clips detector coordinates so negative edges never wrap in NumPy
+- Strict finite and range validation on `det_score` and bounding box coordinates
+"""
 from __future__ import annotations
+
+import math
 from dataclasses import dataclass
 from typing import Any
+
 import cv2
 import numpy as np
 
@@ -19,42 +27,53 @@ class FaceQuality:
     center_offset: float
 
 
+def visible_face_box(frame: np.ndarray, face: Any) -> tuple[float, float, float, float] | None:
+    """Clip detector coordinates before slicing so negative ends never wrap in NumPy."""
+    try:
+        x1, y1, x2, y2 = map(float, face.bbox)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(map(math.isfinite, (x1, y1, x2, y2))):
+        return None
+    h, w = frame.shape[:2]
+    x1, y1 = max(0.0, x1), max(0.0, y1)
+    x2, y2 = min(float(w), x2), min(float(h), y2)
+    if x2 - x1 <= 1 or y2 - y1 <= 1:
+        return None
+    return x1, y1, x2, y2
+
+
 def measure_face_quality(frame: np.ndarray, face: Any) -> FaceQuality:
     """Estimate if a detected face is sharp, lit, foreground-sized, and centered."""
-    det_score = float(getattr(face, "det_score", 0.75))
-    h, w = frame.shape[:2]
-
     try:
-        x1, y1, x2, y2 = [float(v) for v in face.bbox]
-    except Exception:
+        det_score = float(getattr(face, "det_score", 0.75))
+    except (TypeError, ValueError, OverflowError):
+        return _empty_quality(0.0)
+    if not 0.0 <= det_score <= 1.0:
+        return _empty_quality(0.0)
+    h, w = frame.shape[:2]
+    box = visible_face_box(frame, face)
+    if box is None:
         return _empty_quality(det_score)
-
-    box_w = max(0.0, x2 - x1)
-    box_h = max(0.0, y2 - y1)
-    if box_w <= 1.0 or box_h <= 1.0 or h <= 0 or w <= 0:
-        return _empty_quality(det_score)
-
-    ix1 = max(0, int(round(x1)))
-    iy1 = max(0, int(round(y1)))
-    ix2 = min(w, int(round(x2)))
-    iy2 = min(h, int(round(y2)))
+    x1, y1, x2, y2 = box
+    box_w, box_h = x2 - x1, y2 - y1
+    ix1, iy1, ix2, iy2 = map(round, box)
     roi = frame[iy1:iy2, ix1:ix2]
     if roi.size == 0:
         return _empty_quality(det_score)
 
-    try:
-        gray = cv2.cvtColor(cv2.resize(roi, (64, 64)), cv2.COLOR_BGR2GRAY)
-        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    except Exception:
-        sharpness = 0.0
+    gray = cv2.cvtColor(cv2.resize(roi, (64, 64)), cv2.COLOR_BGR2GRAY)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     sharp_score = float(np.clip(sharpness / 400.0, 0.0, 1.0))
 
-    try:
-        ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
-        illumination_mean = float(np.mean(ycrcb[:, :, 0]))
-    except Exception:
-        illumination_mean = 128.0
-    illumination_score = float(np.clip(1.0 - abs(illumination_mean - 128.0) / 128.0, 0.0, 1.0))
+    ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
+    illumination_mean = float(np.mean(ycrcb[:, :, 0]))
+    if 75.0 <= illumination_mean <= 185.0:
+        illumination_score = 1.0
+    elif illumination_mean < 75.0:
+        illumination_score = float(np.clip(illumination_mean / 75.0, 0.0, 1.0))
+    else:
+        illumination_score = float(np.clip((255.0 - illumination_mean) / 70.0, 0.0, 1.0))
 
     face_area = box_w * box_h
     size_score = float(np.clip(face_area / ((h * w + 1.0) * 0.15), 0.0, 1.0))
@@ -89,7 +108,7 @@ def measure_face_quality(frame: np.ndarray, face: Any) -> FaceQuality:
 
 def _empty_quality(det_score: float) -> FaceQuality:
     return FaceQuality(
-        score=float(det_score) * 0.20,
+        score=0.0,
         det_score=float(det_score),
         sharpness=0.0,
         sharp_score=0.0,
