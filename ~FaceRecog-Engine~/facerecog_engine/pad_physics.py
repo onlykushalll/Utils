@@ -53,6 +53,15 @@ class POSResult:
 
 
 @dataclass(frozen=True)
+class ParallaxResult:
+    measured: bool
+    yaw_delta: float
+    residual: float
+    score: float
+    reliability: float
+
+
+@dataclass(frozen=True)
 class ChromaticStereoResult:
     measured: bool
     correlation: float
@@ -76,6 +85,155 @@ def _sigmoid(x: float) -> float:
     if x <= -18.0:
         return 0.0
     return 1.0 / (1.0 + math.exp(-x))
+
+
+def _solve_3x3(A: list[list[float]], b: list[float]) -> list[float] | None:
+    """Gaussian elimination with partial pivoting for 3x3 normal equations."""
+    M = [
+        [A[0][0], A[0][1], A[0][2], b[0]],
+        [A[1][0], A[1][1], A[1][2], b[1]],
+        [A[2][0], A[2][1], A[2][2], b[2]],
+    ]
+    for col in range(3):
+        pivot_row = max(range(col, 3), key=lambda r: abs(M[r][col]))
+        if abs(M[pivot_row][col]) < 1e-8:
+            return None
+        if pivot_row != col:
+            M[col], M[pivot_row] = M[pivot_row], M[col]
+        diag = M[col][col]
+        for c in range(col, 4):
+            M[col][c] /= diag
+        for r in range(3):
+            if r == col:
+                continue
+            factor = M[r][col]
+            for c in range(col, 4):
+                M[r][c] -= factor * M[col][c]
+    return [M[0][3], M[1][3], M[2][3]]
+
+
+def compute_planar_parallax_residual(
+    ref_anchors: Sequence[tuple[float, float]],
+    cur_anchors: Sequence[tuple[float, float]],
+    ref_protruding: Sequence[tuple[float, float]],
+    cur_protruding: Sequence[tuple[float, float]],
+    *,
+    yaw_delta: float,
+    eye_span: float,
+    min_yaw_delta: float = 0.035,
+    reliability_scale: float = 1.0,
+) -> ParallaxResult:
+    """2D planar-affine non-planar 3D parallax check (ported from FocusBuddy padPhysics.ts).
+
+    Fits a single 2D affine plane mapping coplanar outer anchors from ref -> cur,
+    then measures the eye-span-normalized median residual of protruding 3D points
+    (e.g. nose tip, lip center). Flat photos & screens obey a single 2D plane even
+    when tilted or rocked; real 3D heads rotating slightly produce genuine residual.
+    """
+    if (
+        len(ref_anchors) < 3
+        or len(cur_anchors) != len(ref_anchors)
+        or not ref_protruding
+        or len(cur_protruding) != len(ref_protruding)
+        or eye_span < 1e-3
+    ):
+        return ParallaxResult(False, yaw_delta, 0.0, 0.5, 0.0)
+
+    if abs(yaw_delta) < min_yaw_delta:
+        return ParallaxResult(False, abs(yaw_delta), 0.0, 0.5, 0.0)
+
+    xtx = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    xty_x = [0.0, 0.0, 0.0]
+    xty_y = [0.0, 0.0, 0.0]
+    for p, q in zip(ref_anchors, cur_anchors):
+        row = (float(p[0]), float(p[1]), 1.0)
+        for i in range(3):
+            xty_x[i] += row[i] * float(q[0])
+            xty_y[i] += row[i] * float(q[1])
+            for j in range(3):
+                xtx[i][j] += row[i] * row[j]
+
+    coef_x = _solve_3x3(xtx, xty_x)
+    coef_y = _solve_3x3(xtx, xty_y)
+    if coef_x is None or coef_y is None:
+        return ParallaxResult(False, abs(yaw_delta), 0.0, 0.5, 0.0)
+
+    residuals = sorted(
+        math.hypot(
+            (coef_x[0] * p[0] + coef_x[1] * p[1] + coef_x[2]) - q[0],
+            (coef_y[0] * p[0] + coef_y[1] * p[1] + coef_y[2]) - q[1],
+        )
+        / eye_span
+        for p, q in zip(ref_protruding, cur_protruding)
+    )
+    mid = len(residuals) // 2
+    median_res = (
+        (residuals[mid - 1] + residuals[mid]) / 2.0
+        if len(residuals) % 2 == 0
+        else residuals[mid]
+    )
+
+    abs_yaw = abs(yaw_delta)
+    expected_min = max(0.012, abs_yaw * 0.16)
+    reliability = _clamp((abs_yaw - min_yaw_delta) / 0.05 + 0.5, 0.5, 1.0) * _clamp(
+        reliability_scale, 0.1, 1.0
+    )
+
+    if median_res < expected_min * 0.25:
+        score = 0.12  # Strictly planar — strong photo/screen spoof signal
+    elif median_res < expected_min * 0.65:
+        score = 0.42
+    elif median_res < expected_min:
+        score = 0.72
+    else:
+        score = 0.96
+
+    return ParallaxResult(True, abs_yaw, median_res, score, reliability)
+
+
+def compute_5pt_planar_parallax(
+    ref_kps: Sequence[Sequence[float]],
+    cur_kps: Sequence[Sequence[float]],
+    min_yaw_delta: float = 0.035,
+) -> ParallaxResult:
+    """Apply 2D planar-affine 3D parallax check to InsightFace 5-point landmarks.
+
+    Uses the 4 outer landmarks (left/right eye, left/right mouth) as the
+    coplanar anchor quad and the protruding nose tip (index 2) as the 3D test
+    point. Reliability is scaled to 0.75 vs dense 8-anchor MediaPipe contours.
+    """
+    if len(ref_kps) < 5 or len(cur_kps) < 5:
+        return ParallaxResult(False, 0.0, 0.0, 0.5, 0.0)
+    try:
+        ref = [(float(p[0]), float(p[1])) for p in ref_kps[:5]]
+        cur = [(float(p[0]), float(p[1])) for p in cur_kps[:5]]
+    except (TypeError, ValueError, IndexError):
+        return ParallaxResult(False, 0.0, 0.0, 0.5, 0.0)
+
+    if not all(math.isfinite(c) for pt in ref + cur for c in pt):
+        return ParallaxResult(False, 0.0, 0.0, 0.5, 0.0)
+
+    ref_eye = math.hypot(ref[1][0] - ref[0][0], ref[1][1] - ref[0][1])
+    cur_eye = math.hypot(cur[1][0] - cur[0][0], cur[1][1] - cur[0][1])
+    if ref_eye < 1e-3 or cur_eye < 1e-3:
+        return ParallaxResult(False, 0.0, 0.0, 0.5, 0.0)
+
+    ref_mid_x = (ref[0][0] + ref[1][0]) * 0.5
+    cur_mid_x = (cur[0][0] + cur[1][0]) * 0.5
+    yaw_delta = (cur[2][0] - cur_mid_x) / cur_eye - (ref[2][0] - ref_mid_x) / ref_eye
+
+    ref_anchors = [ref[0], ref[1], ref[3], ref[4]]
+    cur_anchors = [cur[0], cur[1], cur[3], cur[4]]
+    return compute_planar_parallax_residual(
+        ref_anchors,
+        cur_anchors,
+        [ref[2]],
+        [cur[2]],
+        yaw_delta=yaw_delta,
+        eye_span=cur_eye,
+        min_yaw_delta=min_yaw_delta,
+        reliability_scale=0.75,
+    )
 
 
 def compute_dhash64(bgr_or_gray: np.ndarray) -> DHash64:

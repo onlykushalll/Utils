@@ -471,14 +471,17 @@ _pkg_root = os.path.dirname(os.path.dirname(__file__))
 for _mod_name in (
     'enrollment',
     'template_store',
+    'adaptive_templates',
+    'dshow_devices',
+    'virtual_camera_detector',
     'face_quality',
     'rppg_detector',
     'depth_liveness',
     'attention_detector',
-    'liveness_detector',
     'screen_flash_liveness',
     'metrics',
     'pad_physics',
+    'liveness_detector',
 ):
     _mod_file = os.path.join(_pkg_root, 'facerecog_engine', f'{_mod_name}.py')
     if os.path.exists(_mod_file):

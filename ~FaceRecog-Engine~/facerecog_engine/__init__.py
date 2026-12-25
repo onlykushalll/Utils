@@ -35,8 +35,11 @@ from facerecog_engine.pad_physics import (
     LayerEvidence,
     LivenessFusionResult,
     POSResult,
+    ParallaxResult,
     ScreenBandingResult,
+    compute_5pt_planar_parallax,
     compute_dhash64,
+    compute_planar_parallax_residual,
     compute_pos_signal,
     detect_screen_banding,
     evaluate_chromatic_stereo,
@@ -45,3 +48,4 @@ from facerecog_engine.pad_physics import (
     generate_chromatic_challenge,
     hamming_distance64,
 )
+from facerecog_engine.adaptive_templates import AdaptiveTemplateStore
